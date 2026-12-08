@@ -1,0 +1,11 @@
+build/
+*.exe
+*.obj
+*.lib
+*.exp
+*.pdb
+*.ncu-rep
+*.qdrep
+ncu_out/
+__pycache__/
+*.egg-info/
