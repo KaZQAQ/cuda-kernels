@@ -22,7 +22,7 @@
 | 项 | 值 |
 |---|---|
 | SM 数量 | 24 |
-| 每 SM 最大线程 | **1536**（不是 2048，别照抄别处的公式） |
+| 每 SM 最大线程 | **1536** |
 | 每 SM 最大 block | 24 |
 | 每 SM 寄存器 | 65536 × 32-bit |
 | 每 SM 共享内存 | 100 KB |
@@ -35,9 +35,9 @@
 > CUDA 默认上报的 8001 MHz 只对应 256 GB/s。这个常数本身就有 ±6% 的不确定性，
 > 所以 **`%peak` 这一列只作参考，真正的参照系是同一进程里测的 `memcpy`。**
 
-### 测量规范（D2 踩坑后确立）
+### 测量规范
 
-1. **所有变体必须在同一进程、同一次运行内对比**——跨会话的绝对数字不可比（见 §4）。
+1. **所有变体在同一进程、同一次运行内对比**——跨会话的绝对数字不可比（见 §4）。
 2. **报告相对比值**，例如"naive@1024 / memcpy = 1.13"，而不是裸 GB/s。
 3. 每个数字至少测量 2 次，确认同会话内重复性 < 3%。
 4. 记录当次 GPU 状态（时钟 / 温度 / 功耗），否则事后无法解释异常。
@@ -270,12 +270,147 @@ int tail = n - n * (n % 4);   // 错误：n*(n%4) 不是"已覆盖长度"
    差异只能来自访存粒度或指令调度。
 3. `PEAK_BW_GBS` 应该固定成 256 还是 272？建议改为"以同次 memcpy 为参照"，彻底绕开这个常数。
 
-## 下一步（D3）
+---
 
-1. 执行一次性的 ncu 权限设置（管理员 PowerShell + 重启）：
-   ```powershell
-   reg add "HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters" /v RmProfilingAdminOnly /t REG_DWORD /d 0 /f
-   ```
-2. 用 `./profile.sh` 抓 `dram__sectors`，验证 H1/H2。
-3. D3 正题：写 `transpose`，**先故意制造 bank conflict，再用 padding 修掉**，
-   建立"共享内存冲突"的直觉——这是后面 GEMM tiling 的前置知识。
+## D3 · 矩阵转置与共享内存 bank conflict（2026-12-09）
+
+**目标**：建立「合并访存」和「共享内存 bank conflict」的直觉，为 D4 的 GEMM tiling 打地基。
+
+### 实现
+
+| 版本 | 做法 |
+|---|---|
+| `transpose_naive` | 每线程一个元素，`out[c*rows + r] = in[r*cols + c]` |
+| `transpose_smem` | 32×32 共享内存 tile，两阶段，中间一次 `__syncthreads()` |
+| `transpose_smem_pad` | 同上，`T[32][32]` → `T[32][33]` |
+
+关键映射（两个阶段 `threadIdx.x` 都走"连续"那一维）：
+
+```cuda
+// 阶段一：tx 沿 in 的列（连续）
+int r = blockIdx.x * blockDim.x + threadIdx.y;
+int c = blockIdx.y * blockDim.y + threadIdx.x;
+if (r < rows && c < cols) T[threadIdx.y][threadIdx.x] = in[r * cols + c];
+
+__syncthreads();
+
+// 阶段二：tx 沿 out 的列（= in 的行，连续）
+int r_ = blockIdx.y * blockDim.y + threadIdx.y;
+int c_ = blockIdx.x * blockDim.x + threadIdx.x;
+if (r_ < cols && c_ < rows) out[r_ * rows + c_] = T[threadIdx.x][threadIdx.y];
+```
+
+### 正确性
+
+`make tcheck`：15 个形状（方阵 / 矩形 / 1×N / 31·32·33 边界 / 1000×777）**三个版本全 PASS**。
+
+### 性能（4096×4096，总流量 134 MB，同一进程内对比）
+
+| 变体 | block=16 | block=32 | block=32 / memcpy |
+|---|---|---|---|
+| naive | 182.8 | 168.0 | 0.75 |
+| smem | 181.8 | 168.3 | 0.75 |
+| **smem_pad** | 182.3 | **211.1** | **0.94** |
+| memcpy（参照） | — | 225.2 | 1.00 |
+
+### ncu：bank conflict 实测（block=32）
+
+| 指标 | `T[32][32]` | `T[32][33]` | 变化 |
+|---|---|---|---|
+| `l1tex__data_bank_conflicts_pipe_lsu_mem_shared.sum` | **16,367,724** | **159,736** | **↓ 102 倍** |
+| `dram__throughput` | 57.70% | 78.06% | +20.4 pt |
+| `sm__throughput` | 15.86% | 21.87% | +6.0 pt |
+| `sm__warps_active`（occupancy） | 64.46% | 63.59% | 基本不变 |
+
+换算成**每个 warp 每次共享内存读取的平均冲突次数**：
+
+- `T[32][32]`：16,367,724 ÷ (16384 blocks × 32 warps) = **31.2 次** → 每次都吃满 32 路串行
+- `T[32][33]`：159,736 ÷ 524,288 = **0.30 次** → 基本无冲突
+
+### 冲突的算术推导
+
+共享内存 32 个 bank，每 bank 4 字节，`bank = (字节地址 / 4) % 32`。
+
+**`T[32][32]`**：`T[i][j]` 地址为 `(i*32 + j)*4`，于是
+```
+bank = (i*32 + j) % 32 = j
+```
+读 `T[tx][ty]` 时 `ty` 固定、`tx` 递增 → 32 个线程的 bank 编号全部相同 → 32 次串行。
+
+**`T[32][33]`**：
+```
+bank = (i*33 + j) % 32 = (i + j) % 32
+```
+`j` 固定、`i` 递增 → bank 编号遍历 0..31，每个线程落在不同 bank → 一次并行。
+
+**只多开一列，就把"全撞同一个 bank"变成"错开到 32 个 bank"。**
+
+### 三个意外发现
+
+**1. naive 转置并不慢（0.75 × memcpy）**
+
+原本预期 naive 会被跨步写拖到 memcpy 的 30% 左右。实测 0.75。
+
+原因：naive 的**跨步读被 L1 吸收了**——同一个 block 的 32 个 warp 读的是相邻列，命中同一批 32 B sector。
+
+对比早先另一份参考实现（合并读 + 跨步写）在同规模下只有 **0.42 × memcpy**。
+
+> **结论：跨步读可以被 cache 吸收，跨步写不能。**
+> 写没有"写合并"的机会，只能 4 B 挤进 32 B sector。所以优化优先级是
+> **先消灭跨步写，再考虑跨步读**。这条推翻了"不合并访存一定慢"的粗暴结论。
+
+**2. smem 相对 naive 的净收益是 0**
+
+`smem@32 = 168.3`，`naive@32 = 168.0`，打平。
+
+因为 smem 换来了两边合并访问，但同时引入了 32 路 bank conflict——**两笔账刚好抵消**。
+真正拿到收益的是 padding（211.1，+25.4%）。
+
+**3. block=16 时 padding 毫无作用**
+
+16×16 tile 只有 2 路冲突，三个版本都在 182 左右。
+冲突从 2 路放大到 32 路，padding 的价值才从 0 变成 +25%。
+
+### 事故记录 1 · 三处映射错误
+
+| 错误 | 表现 | 根因 |
+|---|---|---|
+| grid 维度与 kernel 的 `blockIdx` 用法相反 | 方阵通过、矩形全错 | `blockIdx.x` 到底配 rows 还是 cols |
+| `out[r*cols + c]` 应为 `out[c*rows + r]` | 同上 | out 的行跨度是 `rows` 不是 `cols` |
+| 阶段二边界写成 `r_ < rows && c_ < cols` | 矩形越界/漏写 | 阶段二的 `r_` 是 out 的行，上限是 `cols` |
+
+**共同点：方阵上这些错误全部互相抵消。** 4096×4096 一路绿灯，`1000×777` 立刻暴露。
+
+> 教训：**bench 只用方阵，等于没测维度映射。** 测试集必须包含 `rows != cols`。
+
+### 事故记录 2 · bench 出现 99864 GB/s
+
+第一次跑出 `smem_pad = 99864 GB/s`（峰值的 367 倍）。
+
+根因：`spot_check` 只抽查 5 个点，且**没有在每次验证前清空输出缓冲**。空函数没有启动 kernel，`d_out` 里还留着上一个变体的正确结果，5 个抽样点全中 → 判为 PASS，计时近乎 0 → 带宽爆炸。
+
+修复：**每次验证前 `cudaMemset` 输出 → 跑 → 全量比对 16.7 M 个元素**。
+
+> 教训：**"没跑"和"跑对了"在抽样下无法区分。**
+> 验证前必须先把输出置于一个不可能被蒙对的状态。
+
+### D3 结论
+
+| 结论 | 证据 |
+|---|---|
+| bank conflict 可以让共享内存读取串行化 32 倍 | 16.37 M vs 0.16 M 冲突，102 倍差距 |
+| padding 消除冲突后带宽 +25.4% | 168.3 → 211.1 GB/s |
+| 该收益与 occupancy 无关 | occupancy 64.46% → 63.59%，几乎持平 |
+| 跨步读可被 L1 吸收，跨步写不行 | naive 0.75 vs 参考实现 0.42（相对 memcpy） |
+| 方阵是维度类 bug 的天然掩体 | 三处映射错误全部在方阵下通过 |
+
+---
+
+## 下一步（D4）：第一版 GEMM
+
+1. `GEMM` step1：**单 block、单 tile、K 不循环**，只验证一个 32×32 结果正确
+2. step2：加 K 方向循环
+3. step3：引入共享内存 tiling（复用 D3 的 tile + `__syncthreads()` 结构）
+4. 每步记录 GFLOPS 和瓶颈判断（compute-bound 还是 memory-bound）
+
+D3 的 padding 经验会直接复用：GEMM 的 `As[BM][BK]` 同样要考虑 bank conflict 与 swizzle。
