@@ -141,6 +141,7 @@ constexpr int BN = 64;   // 64 列
 constexpr int BK = 16;   // K 方向每次推进 16
 constexpr int TM = 4;    // 每线程 4 行
 constexpr int TN = 4;    // 每线程 4 列
+constexpr int NT = (BM / TM) * (BN / TN);
 
 __global__ void gemm_reg_kernel(const float*    A, 
                                 const float*    B, 
@@ -156,24 +157,25 @@ __global__ void gemm_reg_kernel(const float*    A,
     int tid = threadIdx.y * 16 + threadIdx.x;   // 0..255
 
     for (int k0 = 0; k0 < K; k0 += BK) {
-        //As loaded
-        for (int e = tid; e < BM * BK; e += blockDim.x * blockDim.y) {
-            const int r = e / BK;        // 0..63   → As 的行
-            const int c = e % BK;        // 0..15   → As 的列
-
-            const int gr = row0 + r;     // A 的行
-            const int gc = k0  + c;      // A 的列（K 方向）
-
+        // As：1024 个元素 / 256 线程 = 每人 4 个
+        #pragma unroll
+        for (int i = 0; i < (BM * BK) / NT; ++i) {
+            const int e  = tid + i * NT;
+            const int r  = e / BK;
+            const int c  = e % BK;
+            const int gr = row0 + r;
+            const int gc = k0 + c;
             As[r][c] = (gr < M && gc < K) ? A[gr * K + gc] : 0.0f;
         }
-        //Bs loaded
-        for (int e = tid; e < BK * BN; e += blockDim.x * blockDim.y) {
-            const int r = e / BN;        // 0..15   → Bs 的行（K 方向）
-            const int c = e % BN;        // 0..63   → Bs 的列
 
-            const int gr = k0   + r;     // B 的行（K 方向）
-            const int gc = col0 + c;     // B 的列（N 方向）
-
+        // Bs：同样每人 4 个
+        #pragma unroll
+        for (int i = 0; i < (BK * BN) / NT; ++i) {
+            const int e  = tid + i * NT;
+            const int r  = e / BN;
+            const int c  = e % BN;
+            const int gr = k0 + r;
+            const int gc = col0 + c;
             Bs[r][c] = (gr < K && gc < N) ? B[gr * N + gc] : 0.0f;
         }
         __syncthreads();
