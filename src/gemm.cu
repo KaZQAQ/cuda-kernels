@@ -1,9 +1,9 @@
 #include "kernels.h"
+#include <cuda_pipeline.h>
 
 // =====================================================================
 // D4：GEMM   C[M,N] = A[M,K] * B[K,N]
 //
-// 四个台阶，每一步只加一个复杂度。每步都先 make gemm 过了再往下走。
 //
 //   step 1  单 block、单 tile、K 不循环      —— 只验证 tile 的索引映射
 //   step 2  加 K 方向循环                    —— 正确性完整（= 下面的 gemm_naive）
@@ -143,21 +143,31 @@ constexpr int TM = 4;    // 每线程 4 行
 constexpr int TN = 4;    // 每线程 4 列
 constexpr int NT = (BM / TM) * (BN / TN);
 
-__global__ void gemm_reg_kernel(const float*    A, 
-                                const float*    B, 
-                                float*          C,
-                                int M, int N, int K) {
-    __shared__ float As[BM][BK]; //64 x 16
-    __shared__ float Bs[BK][BN]; //16 x 64
-    float acc[TM][TN] = {}; 
+__device__ __forceinline__ void load_tile(  float (*As)[BK], 
+                                            float (*Bs)[BN],
+                                            const float* A, 
+                                            const float* B,
+                                            int row0, int col0, 
+                                            int k0,
+                                            int M, int N, int K, 
+                                            int tid) {
 
-    int row0 = blockIdx.y * BM;      // C 的行起点
-    int col0 = blockIdx.x * BN;      // C 的列起点
-
-    int tid = threadIdx.y * 16 + threadIdx.x;   // 0..255
-
-    for (int k0 = 0; k0 < K; k0 += BK) {
-        // As：1024 个元素 / 256 线程 = 每人 4 个
+        // As：1024 个元素 / 256 线程 = 每线程 4 个
+    if ((K & 3) == 0) {
+        const int r = tid / (BK / 4);
+        const int q = tid % (BK / 4);
+        const int gr = row0 + r;
+        const int gc = k0 + q * 4;
+        if (gr < M && gc + 3 < K) {
+            __pipeline_memcpy_async(&As[r][q * 4], &A[gr * K + gc], 16);
+        }  else {
+            #pragma unroll
+            for(int i=0; i < 4; ++i) {
+                const int c = q * 4 + i;
+                As[r][c] = (gr < M && k0 + c < K) ? A[gr * K + k0 + c] : 0.0f;
+            }
+        }
+    }  else {
         #pragma unroll
         for (int i = 0; i < (BM * BK) / NT; ++i) {
             const int e  = tid + i * NT;
@@ -167,32 +177,83 @@ __global__ void gemm_reg_kernel(const float*    A,
             const int gc = k0 + c;
             As[r][c] = (gr < M && gc < K) ? A[gr * K + gc] : 0.0f;
         }
+    }
 
-        // Bs：同样每人 4 个
+        
+
+        // Bs：同样每线程 4 个
+    if ((N & 3) == 0) {
+        const int r  = tid / (BN / 4);
+        const int q  = tid % (BN / 4);
+        const int gr = k0 + r;
+        const int gc = col0 + q * 4;
+        if (gr < K && gc + 3 < N) {
+            __pipeline_memcpy_async(&Bs[r][q * 4], &B[gr * N + gc], 16);
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int c = q * 4 + i;
+                Bs[r][c] = (gr < K && col0 + c < N) ? B[gr * N + col0 + c] : 0.0f;
+            }
+        }
+    } else {
         #pragma unroll
         for (int i = 0; i < (BK * BN) / NT; ++i) {
-            const int e  = tid + i * NT;
-            const int r  = e / BN;
-            const int c  = e % BN;
-            const int gr = k0 + r;
-            const int gc = col0 + c;
+            const int e = tid + i * NT;
+            const int r = e / BN, c = e % BN;
+            const int gr = k0 + r, gc = col0 + c;
             Bs[r][c] = (gr < K && gc < N) ? B[gr * N + gc] : 0.0f;
         }
+    }
+}
+
+
+
+__global__ void gemm_reg_kernel(const float*    A, 
+                                const float*    B, 
+                                float*          C,
+                                int M, int N, int K) {
+    __shared__ float AsBuf[2][BM][BK]; //64 x 16
+    __shared__ float BsBuf[2][BK][BN]; //16 x 64
+    float acc[TM][TN] = {}; 
+
+    int row0 = blockIdx.y * BM;      // C 的行起点
+    int col0 = blockIdx.x * BN;      // C 的列起点
+
+    int tid = threadIdx.y * (BN / TN) + threadIdx.x;   // 0..255
+
+    load_tile(AsBuf[0], BsBuf[0], A, B, row0, col0, 0, M, N, K, tid);
+    __pipeline_commit();            // 提交这一批
+
+
+    for(int k0 = 0, step = 0; k0 < K; k0 += BK, ++step) {
+        const int cur = step & 1;
+        const int nxt = cur ^ 1;
+
+        // ---------- 先发射下一块（不等待） ----------
+        if (k0 + BK < K)
+            load_tile(AsBuf[nxt], BsBuf[nxt], A, B, row0, col0, k0 + BK, M, N, K, tid);
+        __pipeline_commit();          // 没搬东西也要 commit，保持计数对齐
+
+        // ---------- 等当前块就绪 ----------
+        __pipeline_wait_prior(1);     // 只等"上一批"，不等刚发射的那批
         __syncthreads();
 
-        for(int k=0;k<BK;k++) {
-            float a[TM];
-            float b[TN];
+        // ---------- 计算当前块 ----------
+        float (*As)[BK] = AsBuf[cur];
+        float (*Bs)[BN] = BsBuf[cur];
 
+        for (int k = 0; k < BK; ++k) {
+            float a[TM], b[TN];
             for (int i = 0; i < TM; ++i) a[i] = As[threadIdx.y * TM + i][k];
             for (int j = 0; j < TN; ++j) b[j] = Bs[k][threadIdx.x * TN + j];
-
-             for (int i = 0; i < TM; ++i)
+            for (int i = 0; i < TM; ++i)
                 for (int j = 0; j < TN; ++j)
                     acc[i][j] += a[i] * b[j];
         }
         __syncthreads();
     }
+    
 
     for (int i = 0; i < TM; ++i)
         for (int j = 0; j < TN; ++j) {
