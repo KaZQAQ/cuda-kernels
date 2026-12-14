@@ -57,3 +57,9 @@ void gemm_smem(const float* A, const float* B, float* C,
 // v3 · 共享内存 + 寄存器 tiling：每线程算 4×4 个输出，进一步提高复用。
 //   分块参数是 gemm.cu 里的编译期常量（BM=64, BN=64, BK=16, TM=TN=4）
 void gemm_reg(const float* A, const float* B, float* C, int M, int N, int K);
+
+// ---------------------------------------------------------------------
+// D6：Tensor Core (TF32) GEMM
+// 语义同 gemm_reg，但内层用 mma.m16n8k8，精度为 TF32（10 位尾数）。
+// ---------------------------------------------------------------------
+void gemm_tc(const float* A, const float* B, float* C, int M, int N, int K);

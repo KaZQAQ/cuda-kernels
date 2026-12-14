@@ -80,3 +80,25 @@ gbench: $(GBENCH)
 
 clean:
 	rm -rf build
+
+# ---------------- D6：Tensor Core ----------------
+TCCHECK_SRCS := src/gemm_tc.cu tests/test_tc.cpp
+TCBENCH_SRCS := src/gemm.cu src/gemm_tc.cu bench/bench_tc.cu
+TCCHECK := build/test_tc
+TCBENCH := build/bench_tc
+
+.PHONY: tctest tcbench
+
+$(TCCHECK): $(TCCHECK_SRCS) $(HDRS) include/tc_utils.h
+	@mkdir -p build
+	$(NVCC) $(NVFLAGS) $(TCCHECK_SRCS) -o $@
+
+$(TCBENCH): $(TCBENCH_SRCS) $(HDRS) include/tc_utils.h
+	@mkdir -p build
+	$(NVCC) $(NVFLAGS) $(TCBENCH_SRCS) -o $@ -lcublas
+
+tctest: $(TCCHECK)
+	./$(TCCHECK)
+
+tcbench: $(TCBENCH)
+	$(WSL_LIB) ./$(TCBENCH)
