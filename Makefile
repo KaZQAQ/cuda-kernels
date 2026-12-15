@@ -102,3 +102,25 @@ tctest: $(TCCHECK)
 
 tcbench: $(TCBENCH)
 	$(WSL_LIB) ./$(TCBENCH)
+
+# ---------------- D7：Attention ----------------
+ATCHECK_SRCS := src/attention.cu tests/test_attention.cpp
+ATBENCH_SRCS := src/attention.cu bench/bench_attention.cu
+ATCHECK := build/test_attention
+ATBENCH := build/bench_attention
+
+.PHONY: atest abench
+
+$(ATCHECK): $(ATCHECK_SRCS) $(HDRS)
+	@mkdir -p build
+	$(NVCC) $(NVFLAGS) $(ATCHECK_SRCS) -o $@
+
+$(ATBENCH): $(ATBENCH_SRCS) $(HDRS)
+	@mkdir -p build
+	$(NVCC) $(NVFLAGS) $(ATBENCH_SRCS) -o $@
+
+atest: $(ATCHECK)
+	./$(ATCHECK)
+
+abench: $(ATBENCH)
+	./$(ATBENCH)

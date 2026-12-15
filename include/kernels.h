@@ -63,3 +63,19 @@ void gemm_reg(const float* A, const float* B, float* C, int M, int N, int K);
 // 语义同 gemm_reg，但内层用 mma.m16n8k8，精度为 TF32（10 位尾数）。
 // ---------------------------------------------------------------------
 void gemm_tc(const float* A, const float* B, float* C, int M, int N, int K);
+
+// ---------------------------------------------------------------------
+// D7：单头 Attention 前向
+//   Q: [Sq, D]   K: [Sk, D]   V: [Sk, D]   ->   O: [Sq, D]
+//   O[i] = softmax_j( Q[i]·K[j] / sqrt(D) ) · V[j]
+//   causal = true 时只允许 j <= i（上三角置 -inf）
+// ---------------------------------------------------------------------
+
+// 朴素实现：把 S = QK^T 完整算出来（Sq x Sk），softmax，再乘 V。
+// 正确、简单，但需要 O(Sq*Sk) 显存 —— 这是 FlashAttention 要消除的。
+void attention_naive(const float* Q, const float* K, const float* V, float* O,
+                     int Sq, int Sk, int D, bool causal);
+
+// FlashAttention 前向：不落盘 S，按 K/V 分块 + online softmax。
+void attention_flash(const float* Q, const float* K, const float* V, float* O,
+                     int Sq, int Sk, int D, bool causal);
