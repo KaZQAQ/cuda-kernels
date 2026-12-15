@@ -1,4 +1,6 @@
 #include "kernels.h"
+#include <cuda_pipeline.h>
+#include "tc_utils.h"
 #include <cmath>
 #include <cstdio>
 
@@ -228,35 +230,46 @@ __global__ void attn_flash_kernel(  const float* Q,
         }
         __syncthreads();
 
-        // ---- 行 softmax：每行 8 个线程（256 线程 = 32 行 × 8）----
+        // ---- 行 softmax：一个 warp 协作处理一行 ----
         {
-            const int r = tid / 8;        // 本线程负责哪一行
-            const int lane8 = tid % 8;    // 8 线程内的编号
+            const int warpId = tid >> 5;                       // 0..7
+            const int lane   = tid & 31;                       // 0..31
+            constexpr int WARPS = THREADS / 32;                // 8
+            constexpr int ROWS_PER_WARP = BR / WARPS;          // 4
 
-            float mx = -INFINITY;
-            for (int j = lane8; j < BC; j += 8) mx = fmaxf(mx, S[r][j]);
-            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
-            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
-            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 4));
+            #pragma unroll
+            for (int ri = 0; ri < ROWS_PER_WARP; ++ri) {
+                const int r = warpId * ROWS_PER_WARP + ri;
 
-            const float m_old = mS[r];
-            const float m_new = fmaxf(m_old, mx);
-            const float alpha = (m_old == -INFINITY) ? 0.f : expf(m_old - m_new);
+                // 1) 本行最大值（lane 各负责 j = lane, lane+32, ...）
+                float mx = -INFINITY;
+                for (int j = lane; j < BC; j += 32) mx = fmaxf(mx, S[r][j]);
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1)
+                    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
 
-            float sum = 0.f;
-            for (int j = lane8; j < BC; j += 8) {
-                const float p = expf(S[r][j] - m_new);
-                S[r][j] = p;
-                sum += p;
-            }
-            sum += __shfl_xor_sync(0xffffffffu, sum, 1);
-            sum += __shfl_xor_sync(0xffffffffu, sum, 2);
-            sum += __shfl_xor_sync(0xffffffffu, sum, 4);
+                const float m_old = mS[r];
+                const float m_new = fmaxf(m_old, mx);
+                const float alpha = (m_old == -INFINITY) ? 0.f : expf(m_old - m_new);
 
-            if (lane8 == 0) {
-                lS[r] = lS[r] * alpha + sum;
-                mS[r] = m_new;
-                alphaS[r] = alpha;
+                // 2) exp 并写回 P
+                float sum = 0.f;
+                for (int j = lane; j < BC; j += 32) {
+                    const float p = expf(S[r][j] - m_new);
+                    S[r][j] = p;
+                    sum += p;
+                }
+                // 3) 求和（warp 归约）
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1)
+                    sum += __shfl_xor_sync(0xffffffffu, sum, off);
+
+                // 4) 只让 lane 0 更新共享状态
+                if (lane == 0) {
+                    lS[r] = lS[r] * alpha + sum;
+                    mS[r] = m_new;
+                    alphaS[r] = alpha;
+                }
             }
         }
         __syncthreads();
@@ -306,10 +319,224 @@ __global__ void attn_flash_kernel(  const float* Q,
     }
 }
 
+// =====================================================================
+// D7-B：Tensor Core 版 FlashAttention（D=64 专用，其他 D 回退到标量版）
+//
+// 一个 block = 128 线程 = 4 warp，负责 BR=64 行 query。
+// 每个 k-block 处理 BC=32 个 key。
+//
+//   S(64x32)  = Q(64x64) · K(32x64)^T     —— 用 mma.m16n8k8
+//   P         = softmax(S)（逐行，沿用标量版）
+//   O(64x64) += P(64x32) · V(32x64)       —— 用 mma.m16n8k8
+//
+// warp 排布 2x2：
+//   warp_id = tid/32; wm = warp_id>>1; wn = warp_id&1
+//   S：每个 warp 负责 32x16
+//   O：每个 warp 负责 32x32
+// =====================================================================
+
+constexpr int T_BR = 32;
+constexpr int T_BC = 16;
+constexpr int T_D  = 64;
+
+__global__ void attn_flash_tc_kernel(const float* Q, const float* K, const float* V,
+                                     float* O, int Sq, int Sk, float scale, int causal) {
+    __shared__ float Qs[T_BR][T_D + 4];
+    __shared__ __align__(16) float Ks[2][T_BC][T_D + 4];
+    __shared__ __align__(16) float Vs[2][T_BC][T_D + 4];
+    __shared__ float S [T_BR][T_BC + 4];
+    __shared__ float mS[T_BR], lS[T_BR], alphaS[T_BR];
+
+    const int tid = threadIdx.x;          // 0..127
+    const int warp = tid >> 5;            // 0..3
+    const int lane = tid & 31;
+    const int wm = warp >> 1;             // 0..1
+    const int wn = warp & 1;              // 0..1
+    const int group = lane >> 2;          // 0..7
+    const int tl = lane & 3;              // 0..3
+    const int row0 = blockIdx.x * T_BR;
+
+    // ---- 装载 Q（只做一次） ----
+    for (int e = tid; e < T_BR * T_D; e += 128) {
+        int r = e / T_D, c = e % T_D;
+        int gi = row0 + r;
+        Qs[r][c] = (gi < Sq) ? Q[(size_t)gi * T_D + c] : 0.0f;
+    }
+    if (tid < T_BR) { mS[tid] = -INFINITY; lS[tid] = 0.0f; }
+
+    // ---- O 的累加器：2 个 m-tile × 4 个 n-tile × 4 ----
+    float o_acc[1][4][4];
+    for (int mt = 0; mt < 1; ++mt)
+        for (int nt = 0; nt < 4; ++nt)
+            for (int c = 0; c < 4; ++c) o_acc[mt][nt][c] = 0.0f;
+
+    // ---- cp.async 预取：把一块 K/V 异步搬进指定缓冲区 ----
+    constexpr int KV_CHUNKS = T_BC * (T_D / 4);      // 32*16 = 512 个 16B 块
+    auto prefetch_kv = [&](int buf, int kk0) {
+        for (int e = tid; e < KV_CHUNKS; e += 128) {
+            const int r = e / (T_D / 4);
+            const int q = e % (T_D / 4);
+            const int j = kk0 + r;
+            if (j < Sk) {
+                __pipeline_memcpy_async(&Ks[buf][r][q * 4], &K[(size_t)j * T_D + q * 4], 16);
+                __pipeline_memcpy_async(&Vs[buf][r][q * 4], &V[(size_t)j * T_D + q * 4], 16);
+            } else {
+                for (int t = 0; t < 4; ++t) { Ks[buf][r][q * 4 + t] = 0.0f; Vs[buf][r][q * 4 + t] = 0.0f; }
+            }
+        }
+    };
+
+    prefetch_kv(0, 0);
+    __pipeline_commit();
+
+    for (int k0 = 0, step = 0; k0 < Sk; k0 += T_BC, ++step) {
+        const int cur = step & 1;
+        const int nxt = cur ^ 1;
+
+        // 预取下一块（与当前块的计算重叠）
+        if (k0 + T_BC < Sk) prefetch_kv(nxt, k0 + T_BC);
+        __pipeline_commit();
+        __pipeline_wait_prior(1);
+        __syncthreads();
+
+        // ---- S = Q K^T ----
+        float s_acc[1][T_BC / 16][4];
+        for (int mt = 0; mt < 1; ++mt)
+            for (int nt = 0; nt < (T_BC / 16); ++nt)
+                for (int c = 0; c < 4; ++c) s_acc[mt][nt][c] = 0.0f;
+
+        for (int kk = 0; kk < T_D; kk += 8) {
+            uint32_t af[1][4];
+            for (int mt = 0; mt < 1; ++mt) {
+                const int br = wm * 16;
+                af[mt][0] = f2tf32(Qs[br + group    ][kk + tl]);
+                af[mt][1] = f2tf32(Qs[br + group + 8][kk + tl]);
+                af[mt][2] = f2tf32(Qs[br + group    ][kk + tl + 4]);
+                af[mt][3] = f2tf32(Qs[br + group + 8][kk + tl + 4]);
+            }
+            for (int nt = 0; nt < (T_BC / 16); ++nt) {
+                const int bc = wn * (T_BC / 2) + nt * 8;
+                const uint32_t b0 = f2tf32(Ks[cur][bc + group][kk + tl]);
+                const uint32_t b1 = f2tf32(Ks[cur][bc + group][kk + tl + 4]);
+                for (int mt = 0; mt < 1; ++mt) {
+                    mma_m16n8k8(s_acc[mt][nt][0], s_acc[mt][nt][1],
+                                s_acc[mt][nt][2], s_acc[mt][nt][3],
+                                af[mt][0], af[mt][1], af[mt][2], af[mt][3], b0, b1);
+                }
+            }
+        }
+
+        // ---- 写 S：缩放 + mask ----
+        for (int mt = 0; mt < 1; ++mt) {
+            const int br = wm * 16;
+            for (int nt = 0; nt < (T_BC / 16); ++nt) {
+                const int bc = wn * (T_BC / 2) + nt * 8;
+                const int r_hi = br + group, r_lo = br + group + 8;
+                const int c0 = bc + tl * 2, c1 = c0 + 1;
+
+                float v0 = s_acc[mt][nt][0] * scale;
+                float v1 = s_acc[mt][nt][1] * scale;
+                float v2 = s_acc[mt][nt][2] * scale;
+                float v3 = s_acc[mt][nt][3] * scale;
+
+                const int gi_hi = row0 + r_hi, gi_lo = row0 + r_lo;
+                const int gj0 = k0 + c0, gj1 = k0 + c1;
+
+                if (gj0 >= Sk || (causal && gj0 > gi_hi)) v0 = -INFINITY;
+                if (gj1 >= Sk || (causal && gj1 > gi_hi)) v1 = -INFINITY;
+                if (gj0 >= Sk || (causal && gj0 > gi_lo)) v2 = -INFINITY;
+                if (gj1 >= Sk || (causal && gj1 > gi_lo)) v3 = -INFINITY;
+
+                S[r_hi][c0] = v0; S[r_hi][c1] = v1;
+                S[r_lo][c0] = v2; S[r_lo][c1] = v3;
+            }
+        }
+        __syncthreads();
+
+        // ---- 行 softmax（前 64 个线程，每线程一行） ----
+        if (tid < T_BR) {
+            const int r = tid;
+            float mx = -INFINITY;
+            for (int j = 0; j < T_BC; ++j) mx = fmaxf(mx, S[r][j]);
+            const float m_old = mS[r];
+            const float m_new = fmaxf(m_old, mx);
+            const float alpha = (m_old == -INFINITY) ? 0.0f : expf(m_old - m_new);
+            float sum = 0.0f;
+            for (int j = 0; j < T_BC; ++j) {
+                float p = expf(S[r][j] - m_new);
+                S[r][j] = p;
+                sum += p;
+            }
+            lS[r] = lS[r] * alpha + sum;
+            mS[r] = m_new;
+            alphaS[r] = alpha;
+        }
+        __syncthreads();
+
+        // ---- O 先乘 alpha ----
+        for (int mt = 0; mt < 1; ++mt) {
+            const int br = wm * 16;
+            const float a_hi = alphaS[br + group];
+            const float a_lo = alphaS[br + group + 8];
+            for (int nt = 0; nt < 4; ++nt) {
+                o_acc[mt][nt][0] *= a_hi; o_acc[mt][nt][1] *= a_hi;
+                o_acc[mt][nt][2] *= a_lo; o_acc[mt][nt][3] *= a_lo;
+            }
+        }
+
+        // ---- O += P V（K 方向 = BC=32，4 个 k-slice） ----
+        for (int kk = 0; kk < T_BC; kk += 8) {
+            uint32_t af[1][4];
+            for (int mt = 0; mt < 1; ++mt) {
+                const int br = wm * 16;
+                af[mt][0] = f2tf32(S[br + group    ][kk + tl]);
+                af[mt][1] = f2tf32(S[br + group + 8][kk + tl]);
+                af[mt][2] = f2tf32(S[br + group    ][kk + tl + 4]);
+                af[mt][3] = f2tf32(S[br + group + 8][kk + tl + 4]);
+            }
+            for (int nt = 0; nt < 4; ++nt) {
+                const int dd = wn * 32 + nt * 8;
+                const uint32_t b0 = f2tf32(Vs[cur][kk + tl    ][dd + group]);
+                const uint32_t b1 = f2tf32(Vs[cur][kk + tl + 4][dd + group]);
+                for (int mt = 0; mt < 1; ++mt) {
+                    mma_m16n8k8(o_acc[mt][nt][0], o_acc[mt][nt][1],
+                                o_acc[mt][nt][2], o_acc[mt][nt][3],
+                                af[mt][0], af[mt][1], af[mt][2], af[mt][3], b0, b1);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // ---- 写回 O / l ----
+    for (int mt = 0; mt < 1; ++mt) {
+        const int br = wm * 16;
+        const int r_hi = br + group, r_lo = br + group + 8;
+        const int gi_hi = row0 + r_hi, gi_lo = row0 + r_lo;
+        for (int nt = 0; nt < 4; ++nt) {
+            const int dd = wn * 32 + nt * 8 + tl * 2;
+            if (gi_hi < Sq) {
+                O[(size_t)gi_hi * T_D + dd    ] = o_acc[mt][nt][0] / lS[r_hi];
+                O[(size_t)gi_hi * T_D + dd + 1] = o_acc[mt][nt][1] / lS[r_hi];
+            }
+            if (gi_lo < Sq) {
+                O[(size_t)gi_lo * T_D + dd    ] = o_acc[mt][nt][2] / lS[r_lo];
+                O[(size_t)gi_lo * T_D + dd + 1] = o_acc[mt][nt][3] / lS[r_lo];
+            }
+        }
+    }
+}
+
 void attention_flash(const float* Q, const float* K, const float* V, float* O,
                      int Sq, int Sk, int D, bool causal) {
-    const int block = 256;
-    const int grid = (Sq + BR - 1) / BR;
     const float scale = 1.0f / sqrtf((float)D);
-    attn_flash_kernel<<<grid, block>>>(Q, K, V, O, Sq, Sk, D, scale, causal ? 1 : 0);
+    if (D == 64) {
+        const int block = 128;
+        const int grid = (Sq + T_BR - 1) / T_BR;
+        attn_flash_tc_kernel<<<grid, block>>>(Q, K, V, O, Sq, Sk, scale, causal ? 1 : 0);
+    } else {
+        const int block = 256;
+        const int grid = (Sq + BR - 1) / BR;
+        attn_flash_kernel<<<grid, block>>>(Q, K, V, O, Sq, Sk, D, scale, causal ? 1 : 0);
+    }
 }

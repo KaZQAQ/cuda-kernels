@@ -831,10 +831,189 @@ C[r * N + c] = acc[mt][nt][0];                    // 直接拿去索引 C
 
 ---
 
-## 下一步（D7）
+---
 
-**可选**：128×128 block tile，把算术强度从 16 提到 32，预期大尺寸能翻倍。
-代价是寄存器 64 个累加器、32 KB 共享内存、占用率降到 33%。
+## D7 · FlashAttention 前向（2026-12-15）
 
-**主线**：D7 FlashAttention 前向。GEMM + online softmax 的融合，
-是「算子工程」这个岗位最直接的敲门砖。
+**目标**：不把 `S = QKᵀ` 落显存，用分块 + online softmax 做单头 attention 前向。
+
+**基线 naive**（三趟：score → softmax → apply）：
+- 显存：S 是 `Sq × Sk`，2048 时 16 MB，4096 时 64 MB
+- 三趟读写 S，2048 时约 300 GFLOP/s，2048³ 约 3.6~6.3 ms
+
+### Online softmax（唯一的新数学）
+
+按 K/V 分块，每行维护 `m`（最大分数）、`l`（exp 之和）、`O`（未归一输出）：
+
+```
+m_new = max(m_old, 本块最大)
+alpha = exp(m_old - m_new)
+P     = exp(S_block - m_new)
+l     = l * alpha + ΣP
+O     = O * alpha + P · V_block
+m     = m_new
+```
+
+最后 `O /= l`。`alpha` 是修正因子：最大值变了，旧累积量按比例缩放。
+
+### 版本演进
+
+| 版本 | 结构 | 2048³ |
+|---|---|---|
+| v1 | 1 线程 1 行，串行扫所有 key，全读全局 | 12.15 ms |
+| v2 | K/V 搬进共享内存（每 block 一份），仍 1 线程 1 行 | 12.80 ms |
+| v3 | block 256 线程合作：S / softmax / O 三阶段 | 3.64 ms |
+| + padding | Qs/Ks/Vs 行宽 MAXD+1 | 1.84 ms |
+| + 7 处修复 | S padding、warp softmax、O 循环交换、causal 跳块等 | 1.36 ms |
+| **TC 版（D=64）** | `mma.m16n8k8` 做 QKᵀ 和 PV | **0.805 ms** |
+
+v1→v2 没变快：K/V 流量省了，但每行仍是单线程串行，**并行度没上去**。
+v3 的关键是「一个 block 256 线程合作处理 32 行」：
+
+```
+每个 block 负责 BR=32 行 query，每次处理 BC=32 个 key
+① Q 的 32 行 → Qs（只搬一次，循环外）
+② K/V 的当前块 → Ks、Vs
+③ S(32×32) = Qs · Ksᵀ × scale（256 线程每人 4 个元素）
+④ 行 softmax：更新 m / l / alpha，P 写回 S
+⑤ O += P·Vs（每线程 8 个元素，先乘 alpha）
+```
+
+### 三个真 bug
+
+| bug | 现象 | 根因 |
+|---|---|---|
+| `Vs[jj] + D` | 结果全错 | 指针多加了 D，越到下一行 / 尾后 |
+| `__syncthreads;` 少括号 | 偶发 race | 这行什么都没做 |
+| `sk` 不是 32 倍数时结果错 | 只有非对齐形状失败 | K/V 填充 0 产生了「假分数 0」，被 softmax 算进去；必须把 `gj >= Sk` 的 S 设成 `-inf` |
+| 越界判断放晚 | illegal memory access | `if (e >= BR*D) break` 写在用了 `S[r][j]` 之后 |
+| block=128 但 THREADS=256 | 一半数据没搬 | launcher 与 kernel 常量不一致 |
+| 开头 return 早于 `__syncthreads` | 死锁隐患 | 最后 block 部分线程提前退出 |
+
+### 性能：padding 与占用率
+
+profile 结果（2048³）：
+
+| | 共享内存 padding 前 | padding 后 |
+|---|---|---|
+| bank conflicts | 67,804,328 | 9,096,358（再给 S 加 padding → 1,216,710） |
+| sm__throughput | 27.8% | 74.2% |
+| 2048³ 耗时 | 3.36 ms | 1.84 ms |
+| DRAM 吞吐 | — | ~3.7% |
+
+**padding 把 2048³ 从 3.36 ms 打到 1.84 ms**，这是整个 D7 里最便宜也最有效的一处。
+DRAM 只有 4%，说明完全不是显存问题——是共享内存访问模式。
+
+### Tensor Core 版（D7-B，D=64 专用）
+
+D=64 时用 `mma.m16n8k8` 做两个 matmul，其他 D 回退到标量版（13 个形状全 PASS）。
+
+**初版**：block=128（4 warp），BR=64，BC=32，warp 排布 2×2。
+
+```
+S(64×32) = Q(64×64) · K(32×64)^T   —— mma
+P        = softmax(S)
+O(64×64) += P(64×32) · V(32×64)    —— mma
+```
+
+`O` 的累加器 `o_acc[2][4][4]` 跨 k-block 保留，每轮先乘 `alphaS[row]` 再加新项。
+初版 2048³ = 0.805 ms（1334 GFLOPS），profile：`warps_active 11.7%`、`tensor pipe 8.1%`、
+`bank_conflicts 17,577,786`、共享内存 41.7 KB。
+
+#### 优化 1：共享内存 padding +4
+
+fragment 读取是 `Qs[br+group][kk+tl]`（group 0..7、tl 0..3）。行宽 64 → bank 只落在 4 个；
++1 → `(group+tl)%32` 仍碰撞；**+4 → `(4*group+tl)%32` 正好铺满 32 个 bank**。
+
+```cuda
+Qs[T_BR][T_D + 4]; Ks[T_BC][T_D + 4]; Vs[T_BC][T_D + 4]; S[T_BR][T_BC + 4];
+```
+
+| | padding 前 | +4 |
+|---|---|---|
+| bank conflicts | 17,577,786 | 1,189,825 |
+| tensor pipe | 8.1% | 16.9% |
+| sm__throughput | 13.9% | 36.5% |
+| 2048³ | 0.805 ms | **0.241 ms** |
+
+#### 优化 2：fragment hoist
+
+S 的 A 片段只跟 `mt` 有关、B 只跟 `nt` 有关，把 A 的加载提到 `nt` 循环外。2048³ 0.241 → 0.232 ms（约 4%）。
+
+#### 优化 3：BR 32（grid 翻倍）
+
+2048 时 grid 从 32 块变 64 块；共享内存 45KB → 31KB，每 SM 从 2 个 block 变 3 个。
+2048³ 0.241 → **0.212 ms**。
+
+**试过但否掉**：
+- BC=16（单独）：0.258，变慢
+- 线程 128 → 256（8 warp）：0.33~0.51，每个 warp 只剩 1 个 m-tile，ILP 减半
+
+#### 优化 4：cp.async 双缓冲
+
+```cuda
+__shared__ __align__(16) float Ks[2][T_BC][T_D + 4];
+__shared__ __align__(16) float Vs[2][T_BC][T_D + 4];
+
+prefetch_kv(0, 0);
+__pipeline_commit();
+for (k0, step) {
+    if (k0 + T_BC < Sk) prefetch_kv((step & 1) ^ 1, k0 + T_BC);
+    __pipeline_commit();
+    __pipeline_wait_prior(1);
+    __syncthreads();
+    // 计算读 Ks[step&1] / Vs[step&1]
+}
+```
+
+16 字节对齐要求：padding 后行宽 68 floats = 272B 是 16 的倍数，源指针行偏移 `j*64*4` 也是。
+双缓冲 BC=32 时共享内存 48KB → 每 SM 只放 2 个 block，2048 反而 0.223；
+**BC=16 后共享内存约 28KB，每 SM 回到 3 个 block**，2048 到 **0.194 ms**。
+
+**最终版（BR=32, BC=16, T_D=64, 128 线程, cp.async 双缓冲）**：
+
+| n | naive | 标量版 | TC 初版 | **TC 最终** |
+|---|---|---|---|---|
+| 128 | 0.027 | 0.049 | 0.029 | **0.013** |
+| 256 | 0.071 | 0.092 | 0.051 | **0.019** |
+| 512 | 0.245 | 0.179 | 0.097 | **0.034** |
+| 1024 | 0.909 | 0.485 | 0.188 | **0.077** |
+| 2048 | 3.6~6.3 | 1.36 | 0.805 | **0.194** |
+
+2048³ = **5548 GFLOPS**，比同轮 naive（5.72 ms）快约 **29×**。
+
+**最终 profile（2048³）**：
+
+```
+sm__throughput         60.75%
+sm__warps_active       21.02%
+pipe_tensor_cycles     22.35%
+dram__throughput        6.58%
+bank_conflicts        682,991
+```
+
+### D7 结论
+
+| 结论 | 证据 |
+|---|---|
+| FlashAttention 正确性：13 个形状全 PASS（含 causal、矩形、D=4..64） | `make atest` |
+| 标量 → TC → 优化：2048³ 1.36 → 0.805 → 0.194 ms | 同轮 bench |
+| 不落盘 S：显存从 O(Sq·Sk) 降到 O(Sq·D) | 2048 时省 16 MB |
+| 共享内存 padding 是最大收益项（+4 而非 +1） | 0.805 → 0.241 ms，冲突 1757 万 → 119 万 |
+| 标量版瓶颈在共享内存读指令 | 26.9M LDS，sm__throughput 79% |
+| TC 初版瓶颈在占用率 | warps_active 11.7%，tensor pipe 8.1% |
+| 优化后占用率 21%、tensor pipe 22%，sm 吞吐 61% | 最终 profile |
+
+---
+
+## 下一步（D8）
+
+D7 已完成（可选的进一步优化：更高 occupancy、D≠64 的 TC 路径）。
+
+**D8：PyTorch 集成 + 端到端**
+
+- 把算子封装成 `torch.utils.cpp_extension` 扩展：`cuda_ops.attention(q, k, v, causal)`
+- 和 `torch.nn.functional.scaled_dot_product_attention` 对比延迟与显存
+- 可选：替换一个小模型（Qwen3-0.6B）的 attention，测端到端吞吐
+
+这是把「作业」变成「作品」的最后一步。
