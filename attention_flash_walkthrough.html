@@ -1,0 +1,2195 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Flash Attention 逐行动画讲解 · attention.cu</title>
+<style>
+:root{
+  --bg:#080b11;
+  --panel:#0e131c;
+  --panel2:#131a26;
+  --line:#1e2836;
+  --line2:#2a3646;
+  --fg:#c7d3e4;
+  --dim:#7b8ba1;
+  --dim2:#55637a;
+  --q:#4c9aff;
+  --k:#bc8cff;
+  --v:#3fb950;
+  --s:#e3b341;
+  --o:#39d0d8;
+  --warn:#f0883e;
+  --bad:#f85149;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{
+  margin:0;background:var(--bg);color:var(--fg);
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Noto Sans CJK SC",sans-serif;
+  display:flex;flex-direction:column;height:100vh;overflow:hidden;
+}
+/* ---------- header ---------- */
+header{
+  height:50px;flex:0 0 50px;display:flex;align-items:center;gap:14px;
+  padding:0 18px;border-bottom:1px solid var(--line);background:var(--panel);
+}
+header h1{font-size:14px;margin:0;font-weight:600;letter-spacing:.2px}
+header h1 span{color:var(--dim);font-weight:400;margin-left:8px;font-size:12px}
+.legend{margin-left:auto;display:flex;gap:14px;font-size:11px;color:var(--dim)}
+.legend i{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:5px;vertical-align:middle}
+/* ---------- layout ---------- */
+main{flex:1;display:grid;grid-template-columns:430px minmax(0,1fr) 360px;min-height:0}
+.col{min-height:0;display:flex;flex-direction:column;border-right:1px solid var(--line)}
+.col:last-child{border-right:none;border-left:1px solid var(--line)}
+.col-h{
+  flex:0 0 30px;display:flex;align-items:center;padding:0 14px;font-size:11px;
+  letter-spacing:.8px;text-transform:uppercase;color:var(--dim2);
+  border-bottom:1px solid var(--line);background:var(--panel);
+}
+/* ---------- code panel ---------- */
+#codeWrap{flex:1;overflow:auto;background:#0a0e15;padding:8px 0 40px;}
+#code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;line-height:1.62;}
+.ln{
+  display:flex;padding:0 12px 0 0;white-space:pre;position:relative;
+  border-left:2px solid transparent;transition:background .18s,border-color .18s;
+}
+.ln .g{
+  flex:0 0 38px;text-align:right;padding-right:10px;color:#39465a;user-select:none;
+  font-size:10.5px;font-variant-numeric:tabular-nums;
+}
+.ln .t{flex:1;min-width:0}
+.ln.hl{background:rgba(76,154,255,.10);border-left-color:var(--q)}
+.ln.hl .g{color:#6f9fd8}
+.ln.dim{opacity:.34}
+.cm{color:#5c6b82;font-style:normal}
+.kw{color:#ff7b72}
+.ty{color:#79c0ff}
+.num{color:#f0b866}
+.fn{color:#d2a8ff}
+/* ---------- stage ---------- */
+#stageBox{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;padding:10px;position:relative;overflow:hidden;background:radial-gradient(1200px 600px at 50% 40%,#0d131d 0%,#080b11 70%)}
+canvas{display:block;border-radius:10px}
+#tip{
+  position:absolute;pointer-events:none;background:#0b1018ee;border:1px solid var(--line2);
+  border-radius:6px;padding:6px 9px;font-size:11px;font-family:ui-monospace,monospace;
+  color:#cfe0f5;opacity:0;transition:opacity .12s;white-space:pre;z-index:5;
+  box-shadow:0 8px 24px #000a;
+}
+/* ---------- info ---------- */
+#infoWrap{flex:1;overflow:auto;padding:16px 16px 60px}
+#info h2{font-size:14px;margin:0 0 4px;color:#e6edf7;font-weight:600}
+#info .sub{font-size:11px;color:var(--dim2);margin-bottom:14px;font-family:ui-monospace,monospace}
+#info p{font-size:12.5px;line-height:1.78;margin:0 0 11px;color:#aebbcf}
+#info code{font-family:ui-monospace,monospace;font-size:11.5px;background:#151d2a;border:1px solid #1e2836;border-radius:4px;padding:1px 5px;color:#9fd0ff}
+#info b{color:#e6edf7;font-weight:600}
+#info .hi{color:#ffd580}
+#info .bad{color:#ff8f87}
+#info .ok{color:#6fdc8c}
+#info .box{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:11px 13px;margin:12px 0;font-size:12px;line-height:1.75}
+#info .box .k{color:var(--dim2);font-size:10.5px;letter-spacing:.6px;text-transform:uppercase;display:block;margin-bottom:6px}
+#info ul{margin:0 0 12px;padding-left:18px}
+#info li{font-size:12.5px;line-height:1.75;margin-bottom:6px;color:#aebbcf}
+#info .f{font-family:ui-monospace,monospace;font-size:11.5px;color:#8fb8e0;background:#0d1521;border-left:2px solid var(--q);padding:8px 11px;border-radius:0 6px 6px 0;margin:10px 0;white-space:pre;overflow-x:auto;line-height:1.7}
+/* ---------- calc ---------- */
+details{border-top:1px solid var(--line);padding:10px 16px 16px;background:#0b1018}
+details summary{cursor:pointer;font-size:11px;letter-spacing:.8px;text-transform:uppercase;color:var(--dim2);outline:none}
+.calc-grid{display:grid;grid-template-columns:auto 1fr;gap:6px 10px;align-items:center;margin-top:12px;font-size:11.5px}
+.calc-grid label{color:var(--dim);font-family:ui-monospace,monospace}
+input[type=range]{width:100%;accent-color:#4c9aff;height:14px}
+#calcOut{font-family:ui-monospace,monospace;font-size:11px;line-height:1.85;margin-top:10px;color:#8fb8e0;background:#0d1521;border:1px solid var(--line);border-radius:6px;padding:9px 11px;white-space:pre;overflow-x:auto}
+#calcOut em{color:#f0b866;font-style:normal}
+/* ---------- footer ---------- */
+footer{
+  flex:0 0 62px;border-top:1px solid var(--line);background:var(--panel);
+  display:flex;align-items:center;gap:12px;padding:0 16px;
+}
+button{
+  background:var(--panel2);border:1px solid var(--line2);color:var(--fg);
+  border-radius:7px;height:32px;padding:0 13px;font-size:12px;cursor:pointer;
+  font-family:inherit;transition:.15s;display:flex;align-items:center;gap:6px;
+}
+button:hover{background:#1a2434;border-color:#37455a}
+button.primary{background:#17324f;border-color:#2b5b8c;color:#cfe6ff}
+button.primary:hover{background:#1d3f63}
+.timeline{flex:1;display:flex;gap:4px;min-width:0}
+.tl{
+  flex:1;height:7px;border-radius:4px;background:#1a2130;cursor:pointer;position:relative;overflow:hidden;
+  transition:.2s;
+}
+.tl:hover{background:#243046}
+.tl.on{background:#2b5b8c}
+.tl.done{background:#1f3a58}
+.tl .fill{position:absolute;left:0;top:0;bottom:0;background:var(--q);width:0}
+.speed{font-size:11px;color:var(--dim);font-family:ui-monospace,monospace;min-width:52px;text-align:center}
+::-webkit-scrollbar{width:9px;height:9px}
+::-webkit-scrollbar-thumb{background:#222d3c;border-radius:5px}
+::-webkit-scrollbar-thumb:hover{background:#2f3d50}
+::-webkit-scrollbar-track{background:transparent}
+@media (max-width:1500px){
+  main{grid-template-columns:380px minmax(0,1fr) 320px}
+}
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Flash Attention 逐行动画讲解<span>attention.cu · attn_flash_kernel · BR=BC=32, D=64, 256 threads</span></h1>
+  <div class="legend">
+    <span><i style="background:#4c9aff"></i>Q</span>
+    <span><i style="background:#bc8cff"></i>K</span>
+    <span><i style="background:#3fb950"></i>V</span>
+    <span><i style="background:#e3b341"></i>S / P</span>
+    <span><i style="background:#39d0d8"></i>O</span>
+  </div>
+</header>
+
+<main>
+  <div class="col">
+    <div class="col-h">代码 · 带注释</div>
+    <div id="codeWrap"><div id="code"></div></div>
+  </div>
+
+  <div class="col">
+    <div class="col-h" id="stageTitle">动画</div>
+    <div id="stageBox">
+      <canvas id="stage"></canvas>
+      <div id="tip"></div>
+    </div>
+  </div>
+
+  <div class="col">
+    <div class="col-h">讲解</div>
+    <div id="infoWrap"><div id="info"></div></div>
+    <details id="calc">
+      <summary>索引计算器 · 拖动滑块</summary>
+      <div class="calc-grid">
+        <label>tid</label><input id="tidR" type="range" min="0" max="255" value="137">
+        <label>k / i</label><input id="kR" type="range" min="0" max="7" value="2">
+      </div>
+      <div class="calc-out" id="calcOut"></div>
+    </details>
+  </div>
+</main>
+
+<footer>
+  <button id="play" class="primary">⏸ 暂停</button>
+  <button id="prev">◀</button>
+  <button id="next">▶</button>
+  <button id="speed">1.0×</button>
+  <div class="timeline" id="timeline"></div>
+</footer>
+
+<script>
+(function(){
+"use strict";
+
+/* ==================================================================
+   0. 问题规模与演示数据
+   ================================================================== */
+const SQ = 64, SK = 64, DD = 64;          // 演示用：Sq=Sk=D=64
+const SCALE = 1 / Math.sqrt(DD);          // 1/sqrt(64) = 0.125
+const BR = 32, BC = 32, THREADS = 256;    // kernel 里的常量
+const ROW0 = 0;                            // 画面默认展示 block 0（Q 的第 0~31 行）
+const GRID = Math.ceil(SQ / BR);           // = 2
+
+// --- 确定性伪随机，保证每次打开数值一致 ---
+function mulberry32(a){
+  return function(){
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rnd = mulberry32(0x5EED2024);
+function gauss(){
+  let u = 0, v = 0;
+  while (u === 0) u = rnd();
+  while (v === 0) v = rnd();
+  return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+}
+const Qv = new Float64Array(SQ * DD);
+const Kv = new Float64Array(SK * DD);
+const Vv = new Float64Array(SK * DD);
+for (let i = 0; i < Qv.length; i++) Qv[i] = gauss();
+for (let i = 0; i < Kv.length; i++) Kv[i] = gauss();
+for (let i = 0; i < Vv.length; i++) Vv[i] = gauss();
+
+/* ==================================================================
+   1. 用 JS 复刻 kernel 的逻辑（用来取真实数值做演示）
+   ================================================================== */
+function runBlock(row0, causal){
+  const O = new Float64Array(BR * DD);
+  const m = new Float64Array(BR).fill(-Infinity);
+  const l = new Float64Array(BR);
+  const steps = [];
+
+  for (let k0 = 0; k0 < SK; k0 += BC){
+    // ---- S = Qs·Ksᵀ·scale，外加 mask ----
+    const S = [];
+    for (let r = 0; r < BR; r++){
+      const row = new Float64Array(BC);
+      for (let j = 0; j < BC; j++){
+        const gi = row0 + r, gj = k0 + j;
+        let s = 0;
+        for (let d = 0; d < DD; d++) s += Qv[gi * DD + d] * Kv[gj * DD + d];
+        s *= SCALE;
+        if (gj >= SK) s = -Infinity;
+        if (causal && gj > gi) s = -Infinity;
+        row[j] = s;
+      }
+      S.push(row);
+    }
+    // ---- online softmax ----
+    const mOld = Float64Array.from(m), lOld = Float64Array.from(l);
+    const P = S.map(r => Float64Array.from(r));
+    const alpha = new Float64Array(BR), mNew = new Float64Array(BR);
+    const rowmax = new Float64Array(BR), rowsum = new Float64Array(BR);
+    for (let r = 0; r < BR; r++){
+      let mx = -Infinity;
+      for (let j = 0; j < BC; j++) mx = Math.max(mx, S[r][j]);
+      const mn = Math.max(mOld[r], mx);
+      const al = (mOld[r] === -Infinity) ? 0 : Math.exp(mOld[r] - mn);
+      let sum = 0;
+      for (let j = 0; j < BC; j++){ const p = Math.exp(S[r][j] - mn); P[r][j] = p; sum += p; }
+      mNew[r] = mn; alpha[r] = al; rowmax[r] = mx; rowsum[r] = sum;
+      l[r] = lOld[r] * al + sum;
+      m[r] = mn;
+    }
+    // ---- O = O·alpha + P·V ----
+    for (let r = 0; r < BR; r++){
+      for (let d = 0; d < DD; d++){
+        let o = O[r * DD + d] * alpha[r];
+        for (let j = 0; j < BC; j++) o += P[r][j] * Vv[(k0 + j) * DD + d];
+        O[r * DD + d] = o;
+      }
+    }
+    steps.push({k0, S, P, mOld, mNew, alpha, lOld, lNew: Float64Array.from(l),
+                rowmax, rowsum, O: Float64Array.from(O)});
+  }
+  return {steps, m, l, O};
+}
+
+const SIM  = runBlock(ROW0, false);   // 讲解主用：非 causal
+const SIMC = runBlock(ROW0, true);    // 仅用于 mask 场景
+
+// 选一行做数值演示：挑"第二轮 max 变化最大"的那行，这样 alpha 缩放看得最清楚
+let DEMO_R = 0, bestGain = -1;
+for (let r = 0; r < BR; r++){
+  const a = SIM.steps[0].rowmax[r];
+  const b = Math.max(a, SIM.steps[1].rowmax[r]);
+  const gain = b - a;
+  if (gain > bestGain){ bestGain = gain; DEMO_R = r; }
+}
+const ST0 = SIM.steps[0], ST1 = SIM.steps[1];
+const DEMO_ROW0 = ST0.S[DEMO_R];
+const DEMO_ROW1 = ST1.S[DEMO_R];
+
+// S 网格的全局色阶范围
+let SMIN = Infinity, SMAX = -Infinity;
+[SIM, SIMC].forEach(sim => sim.steps.forEach(st => st.S.forEach(row => {
+  for (let j = 0; j < BC; j++){ const v = row[j]; if (isFinite(v)){ if (v < SMIN) SMIN = v; if (v > SMAX) SMAX = v; } }
+})));
+
+/* ==================================================================
+   2. 代码清单（原文 + 逐行注释）
+   ================================================================== */
+const CODE = [
+{n:'', m:'', t:'// ═══════════════════════════════════════════════════════════════════════'},
+{n:'', m:'', t:'//  attention.cu  第 168 ~ 276 行 —— 原样摘录，注释为讲解所加'},
+{n:'', m:'', t:'//  运行参数：Sq=64  Sk=64  D=64   causal=0'},
+{n:'', m:'', t:'//  启动配置：grid = ceil(Sq/BR) = 2 个 block，block = 256 线程'},
+{n:'', m:'', t:'// ═══════════════════════════════════════════════════════════════════════'},
+{n:'', m:'', t:''},
+
+{n:'168', m:'const', t:'constexpr int BR        = 32;      // 每个 block 管 32 行 query'},
+{n:'',    m:'const', t:'                                    //  ↑ Br：Query（行）方向的 tile 高度'},
+{n:'',    m:'const', t:'                                    //    决定 grid.x = ceil(Sq/BR) = 2'},
+{n:'',    m:'const', t:'                                    //    也决定 Qs / S / mS / lS 的行数'},
+{n:'',    m:'const', t:'                                    //    ★ 行与行之间没有任何依赖 —— 这正是 Flash 能按行切块的根据'},
+{n:'169', m:'const', t:'constexpr int BC        = 32;      // 每次处理 32 个 key'},
+{n:'',    m:'const', t:'                                    //  ↑ Bc：Key（列）方向的 tile 宽度'},
+{n:'',    m:'const', t:'                                    //    也是 for(k0=0; k0<Sk; k0+=BC) 的步长'},
+{n:'',    m:'const', t:'                                    //    Sk=64 → k0 取 0,32 两轮；S 矩阵从不上显存'},
+{n:'170', m:'const', t:'constexpr int MAXD      = 64;'},
+{n:'',    m:'const', t:'                                    //  ↑ 头维上限 D <= 64，否则 Ks/Vs/Qs 越界'},
+{n:'',    m:'const', t:'                                    //    也是 Qs/Ks/Vs 第三维 "MAXD+1" 的来源（+1 = padding）'},
+{n:'171', m:'const', t:'constexpr int THREADS   = 256;'},
+{n:'',    m:'const', t:'                                    //  ↑ 8 个 warp。"每线程几个元素"全部由它除出来：'},
+{n:'',    m:'const', t:'                                    //      BR*D  = 32*64 = 2048 → 2048/256 = 8  （Qs 装载、O 累加）'},
+{n:'',    m:'const', t:'                                    //      BR*BC = 32*32 = 1024 → 1024/256 = 4  （S 计算）'},
+{n:'',    m:'const', t:'                                    //      BC*D  = 32*64 = 2048 → 8            （Ks/Vs 装载）'},
+{n:'',    m:'',      t:''},
+
+{n:'',    m:'sig',   t:'// ── 参数 ────────────────────────────────────────────────────────────────'},
+{n:'',    m:'sig',   t:'//   Q/K/V/O : 全局显存里的行主序矩阵，元素 (i,d) 的地址 = i*D + d'},
+{n:'',    m:'sig',   t:'//   Sq/Sk/D : 三个维度；scale 在 host 算好传进来（省一次 sqrt）'},
+{n:'',    m:'sig',   t:'//   causal  : 1 表示下三角 mask，全局下标 j > i 的位置不参与 softmax'},
+{n:'',    m:'sig',   t:'//   blockIdx.x 直接就是"第几组 query 行"，即 row0 = blockIdx.x * BC'},
+{n:'173', m:'sig',   t:'__global__ void attn_flash_kernel(  const float* Q, '},
+{n:'174', m:'sig',   t:'                                    const float* K, '},
+{n:'175', m:'sig',   t:'                                    const float* V,'},
+{n:'176', m:'sig',   t:'                                    float* O, int Sq, int Sk, '},
+{n:'177', m:'sig',   t:'                                    int D, float scale, int causal) {'},
+{n:'',    m:'',      t:''},
+
+{n:'',    m:'smem',  t:'    // ── 共享内存布局（全部是静态分配，编译器算好偏移）───────────────'},
+{n:'',    m:'smem',  t:'    //    Qs[32][65] : 32*65*4 = 8320 B   本 block 的 32 行 query'},
+{n:'',    m:'smem',  t:'    //    Ks[32][65] : 32*65*4 = 8320 B   当前 k0 轮的 32 个 key'},
+{n:'',    m:'smem',  t:'    //    Vs[32][65] : 32*65*4 = 8320 B   与之对应的 32 行 value'},
+{n:'',    m:'smem',  t:'    //    S [32][32] : 32*32*4 = 4096 B   这一轮的分数 tile（不落显存！）'},
+{n:'',    m:'smem',  t:'    //    mS/lS/alphaS[32] : 3*32*4 = 384 B'},
+{n:'',    m:'smem',  t:'    //    合计 29440 B ≈ 28.8 KB，在 48 KB 静态上限之内'},
+{n:'180', m:'smem',  t:'    __shared__ float Qs[BC][MAXD + 1]; // Q'},
+{n:'',    m:'smem',  t:'                                    //  ★ 第一维写的是 BC 而不是 BR'},
+{n:'',    m:'smem',  t:'                                    //    因为 BR==BC==32 才能"碰巧"正确；'},
+{n:'',    m:'smem',  t:'                                    //    若哪天把 BR 改成 48，这里就静默越界了'},
+{n:'',    m:'smem',  t:'                                    //  ★ 第二维 MAXD+1 的 +1 是 padding：'},
+{n:'',    m:'smem',  t:'                                    //    行 stride 由 64 变成 65，错开 shared bank'},
+{n:'181', m:'smem',  t:'    __shared__ float Ks[BC][MAXD + 1]; // K 块：32×64 = 8 KB'},
+{n:'182', m:'smem',  t:'    __shared__ float Vs[BC][MAXD + 1]; // V 块：32×64 = 8 KB'},
+{n:'183', m:'smem',  t:'    __shared__ float S [BR][BC];     // 4 KB'},
+{n:'',    m:'smem',  t:'                                    //  ★ 这一块没有 padding：stride = 32 = bank 数，'},
+{n:'',    m:'smem',  t:'                                    //    softmax 阶段 tid<32 读 S[r][j] 会 32 路冲突'},
+{n:'184', m:'smem',  t:'    __shared__ float mS[BR], lS[BR], alphaS[BR];'},
+{n:'',    m:'',      t:''},
+
+{n:'186', m:'qload', t:'    //load Qs'},
+{n:'187', m:'qload', t:'    int tid = threadIdx.x;'},
+{n:'',    m:'qload', t:'                                    //  线程在 block 内的编号 0..255，全程复用'},
+{n:'188', m:'qload', t:'    const int row0 = blockIdx.x * BC;'},
+{n:'',    m:'qload', t:'                                    //  ★ 这里乘的是 BC 而不是 BR（等价于乘 BR，两者相等）'},
+{n:'',    m:'qload', t:'                                    //    block 0 → row0=0，block 1 → row0=32'},
+{n:'189', m:'qload', t:'    for (int e = tid; e < BR * D; e += THREADS) {'},
+{n:'',    m:'qload', t:'                                    //  网格跨步循环：2048 个元素，256 线程 → 每人 8 个'},
+{n:'',    m:'qload', t:'                                    //  第 k 个：e = tid + k*THREADS（k = 0..7）'},
+{n:'190', m:'qload', t:'        int r = e / D, c = e % D;'},
+{n:'',    m:'qload', t:'                                    //  ★ 一维线性下标 e 拆成二维 (r,c)：'},
+{n:'',    m:'qload', t:'                                    //    r = e / D → 行（D=64 是 2 的幂，编译成 >>6）'},
+{n:'',    m:'qload', t:'                                    //    c = e % D → 列（编译成 &63）'},
+{n:'191', m:'qload', t:'        int gi = row0 + r;'},
+{n:'',    m:'qload', t:'                                    //  局部行号 r → 全局 query 行号 gi'},
+{n:'192', m:'qload', t:'        Qs[r][c] = (gi < Sq) ? Q[(size_t)gi * D + c] : 0.f;'},
+{n:'',    m:'qload', t:'                                    //  ★ 全局地址 = gi*D + c = (row0 + e/D)*D + e%D = row0*D + e'},
+{n:'',    m:'qload', t:'                                    //    → 整个循环其实是线性遍历：thread tid 读 row0*D + tid + k*256'},
+{n:'',    m:'qload', t:'                                    //    → 相邻 tid 读相邻地址 = 完全合并访存，每 warp 128 B'},
+{n:'',    m:'qload', t:'                                    //  ★ 越界填 0 而不是 return：共享内存里不能留上一轮的垃圾'},
+{n:'',    m:'qload', t:'                                    //    共享地址 = r*(MAXD+1) + c = e + r（每行多跳 1 格）'},
+{n:'193', m:'qload', t:'    }'},
+{n:'',    m:'',      t:''},
+
+{n:'194', m:'init',  t:'    if (tid < BR) { mS[tid] = -INFINITY; lS[tid] = 0.f; }'},
+{n:'',    m:'init',  t:'                                    //  ★ m 的初值是 -INFINITY 而不是 0 —— 0 是一个合法的分数，'},
+{n:'',    m:'init',  t:'                                    //    用它当初值会污染第一轮的 rowmax'},
+{n:'',    m:'init',  t:'                                    //    只有 tid<32 的线程干活，这就是"行统计交给 0..Br-1"'},
+{n:'',    m:'',      t:''},
+
+{n:'197', m:'acc',   t:'    float acc[8];                 // O 的累加器，放寄存器，跨 k0 存活'},
+{n:'198', m:'acc',   t:'    for (int k=0;k<8;++k) acc[k] = 0.0f;'},
+{n:'',    m:'acc',   t:'                                    //  ★ BR*D = 2048 个输出元素 / 256 线程 = 每人 8 个'},
+{n:'',    m:'acc',   t:'                                    //  ★ 映射：e = tid + k*256，r = e/64，d = e%64'},
+{n:'',    m:'acc',   t:'                                    //    → r = tid/64 + 4k（行），d = tid%64（列）'},
+{n:'',    m:'acc',   t:'                                    //    → 每个线程的 d 是固定的！8 个元素 = 同一列、8 个不同行'},
+{n:'',    m:'',      t:''},
+
+{n:'200', m:'kloop', t:'    for (int k0 = 0;k0 < Sk; k0 += BC) {'},
+{n:'',    m:'kloop', t:'                                    //  ★ 沿 Key 方向的循环：k0 = 0, 32 （Sk=64）'},
+{n:'',    m:'kloop', t:'                                    //    每一轮：搬 K/V → 算 S → 更新 m/l/alpha → 更新 O'},
+{n:'',    m:'kloop', t:'                                    //    K/V 每次只搬 32 行，S 只有 32×32 —— 显存占用与 Sk 无关'},
+{n:'',    m:'',      t:''},
+
+{n:'201', m:'kvload',t:'        //load Ks Vs'},
+{n:'202', m:'kvload',t:'        for (int e = tid ; e < BC * D; e += THREADS) {'},
+{n:'',    m:'kvload',t:'                                    //  ★ BC*D = 2048，同样每人 8 个元素'},
+{n:'203', m:'kvload',t:'            const int r = e / D, c = e % D, j = k0 + r;'},
+{n:'',    m:'kvload',t:'                                    //    r = e>>6 → K/V 的局部行；c = e&63 → 列 d'},
+{n:'',    m:'kvload',t:'                                    //    j = k0 + r → 全局 key 下标'},
+{n:'204', m:'kvload',t:'            if(j < Sk) {'},
+{n:'205', m:'kvload',t:'                Ks[r][c] = K[(size_t)j * D + c];'},
+{n:'206', m:'kvload',t:'                Vs[r][c] = V[(size_t)j * D + c];'},
+{n:'',    m:'kvload',t:'                                    //  ★ 同一个 e 同时喂 Ks 和 Vs —— 一次地址计算搬两组数据'},
+{n:'',    m:'kvload',t:'                                    //    全局地址 = j*D + c = k0*D + e（与 Q 的装载完全同构）'},
+{n:'207', m:'kvload',t:'            }  else {'},
+{n:'208', m:'kvload',t:'                Ks[r][c] = 0.0f;'},
+{n:'209', m:'kvload',t:'                Vs[r][c] = 0.0f;'},
+{n:'210', m:'kvload',t:'            }'},
+{n:'',    m:'kvload',t:'                                    //  ★ 越界的 key 必须显式写 0，不能"跳过不写"：'},
+{n:'',    m:'kvload',t:'                                    //    否则 S 的乘法会读到上一轮残留的垃圾值'},
+{n:'211', m:'kvload',t:'        }'},
+{n:'212', m:'kvload',t:'        __syncthreads();'},
+{n:'',    m:'kvload',t:'                                    //  ★ 唯一一道"装载 → 计算"的屏障'},
+{n:'',    m:'kvload',t:'                                    //    它同时保护了循环外写的 Qs（第一轮靠它才可见）'},
+{n:'',    m:'',      t:''},
+
+{n:'214', m:'scomp', t:'        //S 32 x 32 = Qs · Ksᵀ × scale'},
+{n:'215', m:'scomp', t:'        for (int e = tid; e < BR * BC; e += THREADS) {'},
+{n:'',    m:'scomp', t:'                                    //  ★ 1024 个分数 / 256 线程 = 每人 4 个（i = 0..3）'},
+{n:'216', m:'scomp', t:'            int r = e / BC, j = e % BC;'},
+{n:'',    m:'scomp', t:'                                    //  ★ r = e>>5（行），j = e&31（列）'},
+{n:'',    m:'scomp', t:'                                    //    一个 warp（tid 0..31）正好覆盖 r=0 的 32 个 j：'},
+{n:'',    m:'scomp', t:'                                    //    warp 0 算第 0 行，warp 1 算第 1 行 ……'},
+{n:'217', m:'scomp', t:'            float s = 0.0f;'},
+{n:'218', m:'scomp', t:'            for (int d = 0; d < D; ++d) s += Qs[r][d] * Ks[j][d];'},
+{n:'',    m:'scomp', t:'                                    //  ★ 点积：Qs 的第 r 行 × Ks 的第 j 行（K 的行就是 key）'},
+{n:'',    m:'scomp', t:'                                    //    所以这里其实是 Q·Kᵀ —— K 没有转置，只是按行取'},
+{n:'',    m:'scomp', t:'                                    //    warp 内所有线程同时读 Qs[r][d]：同一地址 → broadcast，1 次事务'},
+{n:'',    m:'scomp', t:'                                    //    同时读 Ks[j][d]：j 不同，地址 = j*65 + d → bank (j+d)%32 全不同 ✓'},
+{n:'219', m:'scomp', t:'            s *= scale;'},
+{n:'',    m:'scomp', t:'                                    //  ★ scale = 1/sqrt(D) = 0.125，缩放放在点积之后做一次'},
+{n:'220', m:'scomp', t:'            int gi = row0 + r, gj = k0 + j;'},
+{n:'',    m:'scomp', t:'                                    //  还原成全局下标，mask 必须用全局坐标判断'},
+{n:'221', m:'scomp', t:'            if (gj >= Sk) s = -INFINITY;          // 越界 key 不参与 softmax'},
+{n:'222', m:'scomp', t:'            if (causal && gj > gi) s = -INFINITY;'},
+{n:'',    m:'scomp', t:'                                    //  ★ -INFINITY 而不是 0：后面 exp(-inf - m) = 0，'},
+{n:'',    m:'scomp', t:'                                    //    正好等价于"这个 key 的权重为 0"'},
+{n:'223', m:'scomp', t:'            S[r][j] = s;'},
+{n:'224', m:'scomp', t:'        }'},
+{n:'225', m:'scomp', t:'        __syncthreads();'},
+{n:'',    m:'scomp', t:'                                    //  ★ 屏障：保证 256 线程写的 S 全部落盘，softmax 才敢读'},
+{n:'',    m:'',      t:''},
+
+{n:'229', m:'softmax', t:'        //Row Softmax'},
+{n:'230', m:'softmax', t:'        if (tid < BR) {'},
+{n:'',    m:'softmax', t:'                                    //  ★ 只让 0..31 号线程做：一个线程负责一整行'},
+{n:'',    m:'softmax', t:'                                    //    行内 32 个数串行扫 —— 简单，但只有 32/256 的线程在干活'},
+{n:'231', m:'softmax', t:'            int r = tid;'},
+{n:'232', m:'softmax', t:'            float mx = -INFINITY;'},
+{n:'233', m:'softmax', t:'            for (int j = 0; j < BC; ++j) mx = fmaxf(mx, S[r][j]);'},
+{n:'',    m:'softmax', t:'                                    //  本轮的 tile 内行最大值 rowmax'},
+{n:'234', m:'softmax', t:'            float m_old = mS[r];'},
+{n:'235', m:'softmax', t:'            float m_new = fmaxf(m_old, mx);'},
+{n:'',    m:'softmax', t:'                                    //  ★ 全局最大值 = max(历史最大值, 本轮最大值)，只增不减'},
+{n:'236', m:'softmax', t:'            float alpha = (m_old == -INFINITY) ? 0.f : expf(m_old - m_new);'},
+{n:'',    m:'softmax', t:'                                    //  ★ alpha = exp(m_old - m_new) ≤ 1，是"重标定因子"'},
+{n:'',    m:'softmax', t:'                                    //    特判 -inf 是为了躲开 (-inf) - (-inf) = NaN'},
+{n:'237', m:'softmax', t:'            float sum = 0.f;'},
+{n:'238', m:'softmax', t:'            for (int j = 0; j < BC; ++j) {'},
+{n:'239', m:'softmax', t:'                float p = expf(S[r][j] - m_new);'},
+{n:'240', m:'softmax', t:'                S[r][j] = p;'},
+{n:'',    m:'softmax', t:'                                    //  ★ 就地覆盖：S 被 P 取代，这块共享内存不需要两份'},
+{n:'241', m:'softmax', t:'                sum += p;'},
+{n:'242', m:'softmax', t:'            }'},
+{n:'243', m:'softmax', t:'            lS[r]  = lS[r] * alpha + sum;'},
+{n:'',    m:'softmax', t:'                                    //  ★ 旧的 l 也要按 alpha 缩放，才能和新基准对齐'},
+{n:'244', m:'softmax', t:'            mS[r]  = m_new;'},
+{n:'245', m:'softmax', t:'            alphaS[r] = alpha;'},
+{n:'',    m:'softmax', t:'                                    //  广播给所有线程：252 线程要用它缩放 acc'},
+{n:'246', m:'softmax', t:'        }'},
+{n:'247', m:'softmax', t:'        __syncthreads();'},
+{n:'',    m:'softmax', t:'                                    //  ★ 屏障：S（现在是 P）、alphaS 对全体线程可见'},
+{n:'',    m:'',      t:''},
+
+{n:'249', m:'oacc',  t:'        //acc[k] = acc[k]×alphaS[row] + Σ_j S[row][j]×Vs[j][d]'},
+{n:'250', m:'oacc',  t:'        for (int k = 0; k < 8; ++k) {'},
+{n:'251', m:'oacc',  t:'            int e = tid + k * THREADS;'},
+{n:'',    m:'oacc',  t:'                                    //  ★ 与 acc[8] 的映射完全一致：e 就是线程 k 号元素的线性下标'},
+{n:'252', m:'oacc',  t:'            if (e >= BR*D) break;'},
+{n:'',    m:'oacc',  t:'                                    //  ★ 用 break 不用 continue：e 随 k 单调递增，越界后面全越界'},
+{n:'253', m:'oacc',  t:'            int r = e / D, d = e % D;'},
+{n:'',    m:'oacc',  t:'                                    //  r = tid/64 + 4k ，d = tid%64'},
+{n:'254', m:'oacc',  t:'            float a = alphaS[r];'},
+{n:'255', m:'oacc',  t:'            float o = acc[k] * a;'},
+{n:'',    m:'oacc',  t:'                                    //  ★ 先缩放旧结果，再累加新结果 —— 顺序不能反'},
+{n:'256', m:'oacc',  t:'            for (int j = 0; j < BC; ++j) o += S[r][j] * Vs[j][d];'},
+{n:'',    m:'oacc',  t:'                                    //  ★ P 的一行 × V 的一列：BC=32 次 FMA'},
+{n:'',    m:'oacc',  t:'                                    //    warp 内 d=0..31 不同 → Vs[j][d] 的 bank 是 (j*65+d)%32，全不同 ✓'},
+{n:'',    m:'oacc',  t:'                                    //    S[r][j] 在 warp 内是同一地址 → broadcast'},
+{n:'',    m:'oacc',  t:'                                    //  ★ 优化点：每个线程 d 固定，Vs[j][d] 被 8 个 k 重复读 8 次'},
+{n:'257', m:'oacc',  t:'            acc[k] = o;'},
+{n:'258', m:'oacc',  t:'        }'},
+{n:'259', m:'oacc',  t:'        __syncthreads();'},
+{n:'',    m:'oacc',  t:'                                    //  ★ 屏障：下一轮要覆盖 Ks/Vs/S，必须等所有人读完'},
+{n:'260', m:'kloop', t:'    }'},
+{n:'',    m:'',      t:''},
+
+{n:'261', m:'write', t:'    for (int k = 0; k < 8; ++k) {'},
+{n:'262', m:'write', t:'        int e = tid + k * THREADS;'},
+{n:'263', m:'write', t:'        int r = e / D, d = e % D, gi = row0 + r;'},
+{n:'264', m:'write', t:'        if (e >= BR*D) break;'},
+{n:'265', m:'write', t:'        if (gi < Sq) O[(size_t)gi * D + d] = acc[k] / lS[r];'},
+{n:'',    m:'write', t:'                                    //  ★ 除以 l 只做这一次，而不是每轮都除'},
+{n:'',    m:'write', t:'                                    //    全局地址 = gi*D + d = row0*D + e，与读入完全对称'},
+{n:'',    m:'write', t:'                                    //    warp 内 d 连续 → 128 B 合并写'},
+{n:'266', m:'write', t:'    }'},
+{n:'267', m:'write', t:'}'},
+{n:'',    m:'',      t:''},
+
+{n:'269', m:'launch',t:'void attention_flash(const float* Q, const float* K, const float* V, float* O,'},
+{n:'270', m:'launch',t:'                     int Sq, int Sk, int D, bool causal) {'},
+{n:'271', m:'launch',t:'    // TODO(D7-1)：grid = ceil(Sq/BR)，block = 256'},
+{n:'272', m:'launch',t:'    const int block = 256;'},
+{n:'273', m:'launch',t:'    const int grid = (Sq + BR - 1) / BR;'},
+{n:'',    m:'launch',t:'                                    //  ★ 向上取整：Sq=64, BR=32 → grid=2'},
+{n:'',    m:'launch',t:'                                    //    Sq 不是 32 的倍数时，最后一个 block 会有空行，靠 gi<Sq 挡住'},
+{n:'274', m:'launch',t:'    const float scale = 1.0f / sqrtf((float)D);'},
+{n:'275', m:'launch',t:'    attn_flash_kernel<<<grid, block>>>(Q, K, V, O, Sq, Sk, D, scale, causal ? 1 : 0);'},
+{n:'276', m:'launch',t:'}'},
+];
+
+/* ==================================================================
+   3. 绘图工具
+   ================================================================== */
+const W = 1000, H = 640;
+const cv = document.getElementById('stage');
+const ctx = cv.getContext('2d');
+const tip = document.getElementById('tip');
+let scaleFit = 1;
+
+function fitCanvas(){
+  const dpr = window.devicePixelRatio || 1;
+  const box = document.getElementById('stageBox');
+  const aw = box.clientWidth - 20, ah = box.clientHeight - 20;
+  const s = Math.max(0.2, Math.min(aw / W, ah / H));
+  scaleFit = s;
+  cv.style.width  = (W * s) + 'px';
+  cv.style.height = (H * s) + 'px';
+  cv.width  = Math.round(W * s * dpr);
+  cv.height = Math.round(H * s * dpr);
+  ctx.setTransform(s * dpr, 0, 0, s * dpr, 0, 0);
+}
+
+function T(s, x, y, o){
+  o = o || {};
+  ctx.save();
+  ctx.font = (o.w || 400) + ' ' + (o.size || 12) + 'px ' +
+    (o.mono ? 'ui-monospace,SFMono-Regular,Menlo,monospace'
+            : '-apple-system,"PingFang SC","Noto Sans CJK SC",sans-serif');
+  ctx.fillStyle = o.color || '#c7d3e4';
+  ctx.textAlign = o.align || 'left';
+  ctx.textBaseline = o.base || 'alphabetic';
+  if (o.alpha !== undefined) ctx.globalAlpha = o.alpha;
+  ctx.fillText(s, x, y);
+  ctx.restore();
+}
+
+function path(x, y, w, h, r){
+  r = Math.min(r === undefined ? 8 : r, Math.min(w, h) / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function panel(x, y, w, h, o){
+  o = o || {};
+  ctx.save();
+  if (o.alpha !== undefined) ctx.globalAlpha = o.alpha;
+  path(x, y, w, h, o.r === undefined ? 8 : o.r);
+  ctx.fillStyle = o.fill || '#0f1621';
+  ctx.fill();
+  if (o.stroke !== null){
+    ctx.strokeStyle = o.stroke || '#1e2836';
+    ctx.lineWidth = o.lw || 1;
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function heat(v){
+  const st = [[13,18,28],[20,42,76],[28,84,142],[44,146,188],[94,196,186],[228,198,112],[246,152,84]];
+  const x = Math.max(0, Math.min(0.9999, v)) * (st.length - 1);
+  const i = Math.floor(x), f = x - i;
+  const a = st[i], b = st[Math.min(i + 1, st.length - 1)];
+  return 'rgb(' + Math.round(a[0] + (b[0] - a[0]) * f) + ',' +
+                  Math.round(a[1] + (b[1] - a[1]) * f) + ',' +
+                  Math.round(a[2] + (b[2] - a[2]) * f) + ')';
+}
+function normS(v){
+  if (!isFinite(v)) return -1;
+  return (v - SMIN) / (SMAX - SMIN);
+}
+
+function arrow(x1, y1, x2, y2, color, curve){
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1.4;
+  ctx.globalAlpha = 0.75;
+  ctx.beginPath();
+  const mx = (x1 + x2) / 2, my = (y1 + y2) / 2 + (curve || 0);
+  ctx.moveTo(x1, y1);
+  ctx.quadraticCurveTo(mx, my, x2, y2);
+  ctx.stroke();
+  const ang = Math.atan2(y2 - my, x2 - mx);
+  ctx.beginPath();
+  ctx.moveTo(x2, y2);
+  ctx.lineTo(x2 - 7 * Math.cos(ang - 0.4), y2 - 7 * Math.sin(ang - 0.4));
+  ctx.lineTo(x2 - 7 * Math.cos(ang + 0.4), y2 - 7 * Math.sin(ang + 0.4));
+  ctx.closePath();
+  ctx.fillStyle = color;
+  ctx.fill();
+  ctx.restore();
+}
+
+/* 画一个矩阵网格；get(r,c) 返回颜色字符串，或 null 表示不画 */
+function mat(x, y, cw, ch, rows, cols, get, o){
+  o = o || {};
+  ctx.save();
+  for (let r = 0; r < rows; r++){
+    for (let c = 0; c < cols; c++){
+      const col = get(r, c);
+      if (col === null) continue;
+      ctx.fillStyle = col;
+      ctx.fillRect(x + c * cw, y + r * ch, cw + 0.5, ch + 0.5);
+    }
+  }
+  ctx.restore();
+}
+
+function gridFrame(x, y, cw, ch, rows, cols, color, label){
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.globalAlpha = 0.55;
+  ctx.lineWidth = 1;
+  ctx.strokeRect(x - 0.5, y - 0.5, cw * cols + 1, ch * rows + 1);
+  ctx.restore();
+  if (label) T(label, x, y - 9, {size:11, color: color, mono: true});
+}
+
+function tag(x, y, s, color, o){
+  o = o || {};
+  ctx.save();
+  ctx.fillStyle = color;
+  const w = ctx.measureText ? 0 : 0;
+  ctx.restore();
+  T(s, x, y, {size: o.size || 11, color: color, mono: true, align: o.align || 'left'});
+}
+
+/* ==================================================================
+   4. 场景定义
+   ================================================================== */
+const SC = [];
+
+/* ---------- S0 全景 ---------- */
+SC.push({
+  title: '0 · 全景：一个 block 负责哪一块',
+  hl: ['sig','launch'],
+  dur: 8000,
+  info: `
+    <h2>先看清问题的形状</h2>
+    <div class="sub">Q:[Sq,D]  K:[Sk,D]  V:[Sk,D]  →  O:[Sq,D]</div>
+    <p>单头注意力就三件事：<b>打分</b>（Q·Kᵀ）、<b>归一化</b>（softmax）、<b>加权求和</b>（P·V）。
+    naive 版本把中间那个 <code>[Sq,Sk]</code> 的分数矩阵 S 老老实实写进显存，再读回来做 softmax，再读回来乘 V——
+    S 的读写量就是 <code>Sq×Sk×4 字节 × 好几趟</code>。</p>
+    <p><b>Flash Attention 的全部秘密只有一条：S 永不落显存。</b>它被切成 <code>[BR,BC]</code> 的小 tile，
+    在共享内存里算出来、立刻用掉、立刻丢掉。为了做到这一点，softmax 必须改写成"可以分块累加"的形式
+    ——那就是 online softmax。</p>
+    <div class="box"><span class="k">并行划分</span>
+      <b>行方向并行</b>：<code>grid.x = ceil(Sq/BR) = 2</code>，block 0 管 Q 的第 0–31 行，block 1 管 32–63 行。
+      每个 block 独立跑完自己那 32 行的整条 attention，<b>block 之间零通信</b>——这是能这么切的前提：第 i 行的输出只依赖 Q[i] 和全部的 K/V。<br>
+      <b>列方向串行</b>：Key/Value 方向不并行，而是在 block 内部用 <code>for(k0=0; k0&lt;Sk; k0+=BC)</code> 循环扫过去。
+    </div>
+    <div class="box"><span class="k">代价</span>
+      行切分让 K/V 被每个 block 重复读一遍：总读入 <code>grid × Sk × D × 2</code> 个 float。
+      Sq 越大 grid 越大，K/V 的重复读就越多——这是 Flash Attention 用带宽换显存必然要付的账。
+      FLOPs 并没有减少（非 causal 时和 naive 完全一样）。
+    </div>
+    <div class="f">本轮演示：Sq=64  Sk=64  D=64
+grid = ceil(64/32) = 2
+k0  = 0, 32   （Sk/BC = 2 轮）
+
+一个 block 的总搬运量：
+  Q  [32×64]  读一次            2048 float
+  K  [32×64]  每轮读一次 ×2     4096 float
+  V  [32×64]  每轮读一次 ×2     4096 float
+  O  [32×64]  最后写一次        2048 float
+  S  32×32    ← 一次都不上显存  ★</div>`,
+  draw(t){
+    const ph = (t * 4) % 4;
+    const cur = Math.floor(ph), frac = ph - cur;
+
+    T('问题规模', 40, 44, {size:13, color:'#e6edf7', w:600});
+    T('演示数据随机生成（固定种子），后面所有数值都是真算出来的', 40, 64, {size:11, color:'#55637a'});
+
+    const mats = [
+      {x: 46,  label:'Q', sub:'[Sq × D] = 64×64', col:'#4c9aff', note:'行 = query'},
+      {x: 250, label:'K', sub:'[Sk × D] = 64×64', col:'#bc8cff', note:'行 = key'},
+      {x: 454, label:'V', sub:'[Sk × D] = 64×64', col:'#3fb950', note:'行 = key'},
+      {x: 700, label:'O', sub:'[Sq × D] = 64×64', col:'#39d0d8', note:'行 = query'},
+    ];
+    mats.forEach((m, i) => {
+      const x = m.x, y = 96;
+      T(m.label, x, y - 8, {size:12, color:m.col, w:700, mono:true});
+      T(m.sub, x + 22, y - 8, {size:10, color:'#55637a', mono:true});
+      // 迷你矩阵
+      for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++){
+        const v = (Math.sin(r * 3.1 + c * 1.7 + i * 2.2) * 0.5 + 0.5);
+        ctx.fillStyle = m.col;
+        ctx.globalAlpha = 0.10 + v * 0.42;
+        ctx.fillRect(x + c * 15, y + r * 15, 14, 14);
+      }
+      ctx.globalAlpha = 1;
+      gridFrame(x, y, 15, 15, 8, 8, m.col);
+      T(m.note, x, y + 8 * 15 + 16, {size:10, color:'#55637a'});
+    });
+    arrow(560, 155, 692, 155, '#39d0d8', -18);
+    T('写回', 636, 138, {size:10, color:'#39d0d8', align:'center'});
+
+    // 分块
+    T('按行切块：每个 block 独占 Q 的连续 32 行', 40, 268, {size:13, color:'#e6edf7', w:600});
+
+    const blocks = [
+      {x: 40,  name:'block 0  (blockIdx.x=0)', row0: 0,  col:'#4c9aff'},
+      {x: 520, name:'block 1  (blockIdx.x=1)', row0: 32, col:'#bc8cff'},
+    ];
+    blocks.forEach((b, bi) => {
+      const active = Math.floor(cur / 2) === bi;
+      panel(b.x, 288, 440, 210, {stroke: active ? b.col : '#1e2836', fill: active ? '#0f1826' : '#0b1119'});
+      T(b.name, b.x + 14, 310, {size:11.5, color: active ? b.col : '#55637a', mono:true});
+      T('Q/O 的第 ' + b.row0 + ' – ' + (b.row0 + 31) + ' 行', b.x + 14, 328, {size:10.5, color:'#55637a'});
+
+      // 32 行的小条
+      for (let r = 0; r < 32; r++){
+        ctx.fillStyle = b.col;
+        ctx.globalAlpha = active ? 0.30 + 0.25 * Math.sin((t * 6) - r * 0.35) : 0.10;
+        ctx.fillRect(b.x + 14, 342 + r * 4.4, 120, 3.6);
+      }
+      ctx.globalAlpha = 1;
+
+      // k0 两轮
+      [0, 1].forEach(ki => {
+        const kx = b.x + 170, ky = 348 + ki * 64;
+        const on = active && (cur % 2) === ki;
+        panel(kx, ky, 250, 52, {
+          stroke: on ? '#e3b341' : '#1a2331',
+          fill: on ? '#1d1a10' : '#0b1119'
+        });
+        T('k0 = ' + (ki * 32) + '   →  key ' + (ki * 32) + '–' + (ki * 32 + 31),
+          kx + 12, ky + 20, {size:11, color: on ? '#e3b341' : '#4a586e', mono:true});
+        T('搬 K/V 32 行 → 算 S 32×32 → 更新 m,l,O', kx + 12, ky + 38,
+          {size:10, color: on ? '#9a8a5e' : '#3b475a'});
+        if (on){
+          ctx.fillStyle = '#e3b341';
+          ctx.globalAlpha = 0.9;
+          ctx.fillRect(kx, ky + 50, 250 * frac, 2);
+          ctx.globalAlpha = 1;
+        }
+      });
+      T('K/V 全部 64 行', b.x + 170, 340, {size:10, color:'#3b475a'});
+    });
+
+    // 公式
+    panel(40, 522, 920, 84, {fill:'#0b1119'});
+    T('O[i] = softmax_j( scale · Q[i]·K[j]ᵀ ) · V[j]         scale = 1/√D = 1/8 = 0.125',
+      60, 552, {size:12.5, mono:true, color:'#8fb8e0'});
+    T('naive：S 全量落显存（Sq×Sk×4 B）再读回来      Flash：S 只在共享内存里存在 32×32 的 tile',
+      60, 580, {size:11.5, color:'#55637a'});
+  }
+});
+
+/* ---------- S1 共享内存布局 ---------- */
+SC.push({
+  title: '1 · 共享内存布局与 padding',
+  hl: ['smem'],
+  dur: 8000,
+  info: `
+    <h2>四块共享内存 + 三个小数组</h2>
+    <div class="sub">静态分配，合计 29440 B ≈ 28.8 KB</div>
+    <p>共享内存是 Flash Attention 的舞台。全局显存里的数据搬进来，算完立刻丢掉。
+    这里四块缓冲区的尺寸都不是随便取的，它们和后面的线程映射一一对应。</p>
+    <div class="f">Qs[32][65]   32*65*4 = 8320 B   本 block 的 32 行 query
+Ks[32][65]   32*65*4 = 8320 B   当前轮的 32 个 key
+Vs[32][65]   32*65*4 = 8320 B   当前轮的 32 行 value
+S [32][32]   32*32*4 = 4096 B   分数 tile（原地被 P 覆盖）
+mS[32] lS[32] alphaS[32]  384 B
+                          ───────
+                          29440 B</div>
+
+    <div class="box"><span class="k">★ 为什么是 MAXD+1 而不是 MAXD</span>
+    这是 <b>bank conflict</b> 的经典补丁。共享内存按 32 个 bank 组织，每个 bank 宽 4 字节，
+    地址 <code>A</code> 落在 <code>bank = A/4 % 32</code>。</p>
+    <p>如果 stride 正好是 64（=2×32），<code>Ks[j][d]</code> 的 bank 号 = <code>(j*64+d)%32 = d%32</code>——
+    和 j 无关。也就是说，当 32 个线程各自读不同 j 的同一列 d 时，它们全部撞进同一个 bank，
+    被迫串行 32 次，这就是 <b>32 路 conflict</b>。</p>
+    <p>把 stride 改成 65，bank 号变成 <code>(j*65+d)%32 = (j+d)%32</code>，32 个 j 刚好铺满 32 个 bank，
+    一次搞定。<b>代价是每行浪费 4 字节，换来 32 倍的访问速度。</b>
+    </div>
+
+    <div class="box"><span class="k">★ S 没有 padding，是个隐患</span>
+    <code>S[BR][BC]</code> 的 stride 正好是 32。softmax 阶段 <code>tid&lt;32</code> 的线程同时读
+    <code>S[r][j]</code>（r 不同、j 相同），bank = <code>(r*32+j)%32 = j</code>——32 路冲突，
+    和上面是同一个病。<b>改成 <code>S[BR][BC+1]</code> 就能消掉</b>，而且 S 只有 1024 个元素，
+    多花的 128 字节可以忽略。这是这份实现里最值得改的一处。
+    </div>
+
+    <div class="box"><span class="k">★ 地址怎么算</span>
+    二维数组在共享内存里是一维的，<code>Qs[r][d]</code> 的字节偏移 =
+    <code>(r*65 + d) * 4</code>。后面每一个"共享地址"都用这个式子在算。
+    </div>`,
+  draw(t){
+    const segs = [
+      {name:'Qs[32][65]', bytes: 8320, col:'#4c9aff', note:'16.25 KB? 不，8.125 KB'},
+      {name:'Ks[32][65]', bytes: 8320, col:'#bc8cff', note:''},
+      {name:'Vs[32][65]', bytes: 8320, col:'#3fb950', note:''},
+      {name:'S [32][32]', bytes: 4096, col:'#e3b341', note:''},
+      {name:'mS/lS/αS',   bytes: 384,  col:'#39d0d8', note:''},
+    ];
+    const total = 29440;
+    const bx = 40, by = 96, bw = 920;
+
+    T('共享内存占用', 40, 44, {size:13, color:'#e6edf7', w:600});
+    T('块内静态分配 · 编译器在编译期算好每一块的偏移', 40, 64, {size:11, color:'#55637a'});
+
+    let x = bx;
+    const appear = Math.min(1, t * 2.2);
+    segs.forEach((s, i) => {
+      const w = bw * s.bytes / total;
+      const grow = Math.max(0, Math.min(1, appear * segs.length - i));
+      const ww = w * grow;
+      if (ww > 0.5){
+        ctx.fillStyle = s.col;
+        ctx.globalAlpha = 0.22;
+        ctx.fillRect(x, by, ww, 70);
+        ctx.globalAlpha = 0.85;
+        ctx.fillRect(x, by, ww, 2);
+        ctx.globalAlpha = 1;
+      }
+      if (grow > 0.9){
+        T(s.name, x + 6, by + 26, {size:10.5, color:s.col, mono:true});
+        T((s.bytes / 1024).toFixed(2) + ' KB', x + 6, by + 44, {size:9.5, color:'#55637a', mono:true});
+      }
+      x += w;
+    });
+    ctx.strokeStyle = '#1e2836';
+    ctx.strokeRect(bx - 0.5, by - 0.5, bw + 1, 71);
+
+    // 地址公式演示
+    const ex = 40, ey = 208;
+    panel(ex, ey, 440, 176, {fill:'#0b1119'});
+    T('例：Qs[3][5] 的偏移', ex + 14, ey + 24, {size:11.5, color:'#8fb8e0', w:600});
+    const steps = [
+      '(r*stride + d) * 4',
+      '(3*65 + 5) * 4',
+      '(195 + 5) * 4',
+      '= 800 字节'
+    ];
+    steps.forEach((s, i) => {
+      const a = Math.min(1, Math.max(0, t * 4 - 0.5 - i * 0.22));
+      T(s, ex + 20 + i * 8, ey + 58 + i * 26, {
+        size: 12.5, mono:true,
+        color: i === 3 ? '#e3b341' : '#6f8fb5',
+        alpha: 0.25 + a * 0.75
+      });
+    });
+    T('stride = MAXD+1 = 65', ex + 300, ey + 24, {size:10, color:'#55637a', mono:true});
+
+    // bank conflict 对比
+    const cx = 520, cy = 208;
+    panel(cx, cy, 440, 176, {fill:'#0b1119'});
+    T('同一个 warp 里 j=0..31 读 Ks[j][d]：', cx + 14, cy + 24, {size:11, color:'#8fb8e0'});
+
+    function banks(sx, sy, stride, title, tint){
+      T(title, sx, sy, {size:10.5, color:tint, mono:true});
+      const d = 5;
+      const hit = new Array(32).fill(0);
+      for (let j = 0; j < 32; j++) hit[((j * stride + d) % 32 + 32) % 32]++;
+      const pulse = 0.55 + 0.45 * Math.sin(t * 8);
+      for (let b = 0; b < 32; b++){
+        const on = hit[b] > 0;
+        const col = on ? tint : '#1a2331';
+        ctx.fillStyle = col;
+        ctx.globalAlpha = on ? (hit[b] > 1 ? 0.35 + 0.5 * pulse : 0.85) : 0.5;
+        ctx.fillRect(sx + b * 12, sy + 10, 10, 26);
+      }
+      ctx.globalAlpha = 1;
+      let maxh = 0; for (let b = 0; b < 32; b++) maxh = Math.max(maxh, hit[b]);
+      T(maxh > 1 ? ('最坏 ' + maxh + ' 路冲突 → 串行 ' + maxh + ' 轮')
+                 : '32 个地址铺满 32 个 bank → 无冲突',
+        sx, sy + 54, {size:10, color: maxh > 1 ? '#ff8f87' : '#6fdc8c'});
+    }
+    banks(cx + 14, cy + 40, 64, 'stride = 64（不加 padding）', '#f85149');
+    banks(cx + 14, cy + 106, 65, 'stride = 65（+1 padding）', '#3fb950');
+
+    T('每个小方块 = 一个 bank（32 个）', cx + 14, cy + 168, {size:9.5, color:'#3b475a'});
+  }
+});
+
+/* ---------- S2 Q 搬运 ---------- */
+SC.push({
+  title: '2 · 搬运 Q：全局 → 共享',
+  hl: ['qload'],
+  dur: 9500,
+  info: `
+    <h2>2048 个元素，256 个线程，8 轮搬完</h2>
+    <div class="sub">Qs[r][c] = Q[(row0+r)*D + c]</div>
+    <p>这是整个 kernel 里最典型的一段"网格跨步循环"，后面 K/V、S、O 全都用同一个套路，
+    所以这一段值得逐字拆开看。</p>
+    <div class="f">for (int e = tid; e < BR*D; e += THREADS) {
+    int r = e / D, c = e % D;
+    int gi = row0 + r;
+    Qs[r][c] = (gi < Sq) ? Q[(size_t)gi * D + c] : 0.f;
+}</div>
+    <p><b>拆成四个问题：</b></p>
+    <ul>
+      <li><b>每个线程处理哪几个元素？</b>
+      第 k 个元素的下标是 <code>e = tid + k*THREADS</code>，k = 0..7。
+      线程 0 处理 0, 256, 512, …；线程 137 处理 137, 393, 649, …</li>
+      <li><b>线性下标怎么变成二维坐标？</b>
+      <code>r = e / D</code>、<code>c = e % D</code>，D=64 是 2 的幂，编译器把除法变成
+      <code>e &gt;&gt; 6</code>、把取模变成 <code>e &amp; 63</code>，两条指令。这就是 GPU 上偏爱
+      D 取 64/128 的原因——如果 D 不是 2 的幂，这里是一次真的整数除法，约 20 个周期。</li>
+      <li><b>全局地址是多少？</b>
+      <code>gi*D + c = (row0 + e/64)*64 + e%64 = row0*64 + e</code>。
+      这个化简很重要：<b>整个循环其实是对全局内存的一次线性扫描</b>。
+      线程 tid 第 k 轮读的地址就是 <code>row0*D + tid + k*256</code>，相邻 tid 读相邻地址。</li>
+      <li><b>共享内存地址是多少？</b>
+      <code>r*(MAXD+1) + c = r*65 + c = e + r</code>。比全局地址多了一个"每行跳 1"。</li>
+    </ul>
+    <div class="box"><span class="k">★ 为什么这样写就是合并访存</span>
+    一个 warp 是连续的 32 个 tid。因为 D=64 且 64 是 32 的倍数，<b>一个 warp 永远落在同一行内</b>
+    （tid 0–31 全在 r=0，tid 32–63 全在 r=1…）。于是 32 个线程读的全局地址是 32 个连续 float
+    = 128 字节 = <b>一次 128B 事务</b>，一点不浪费。写共享内存同样连续 32 个 float，
+    warp 内 r 相同 → 也是无冲突的。</div>
+    <div class="box"><span class="k">★ 两个小坑</span>
+    <b>其一</b>：越界写 0，不能 <code>return</code>。共享内存里如果留的是上一轮的垃圾，后面算出来的 S 就是脏的。<br>
+    <b>其二</b>：这段代码写完 Qs <b>没有</b> <code>__syncthreads()</code>。它能跑对，是因为循环体里
+    第 212 行那道屏障恰好挡在 S 计算之前，顺带保护了 Qs。这是一个隐式依赖——如果哪天循环体结构变了，
+    这里就会变成偶发的数据竞争。</div>
+    <div class="box"><span class="k">★ 一个小瑕疵</span>
+    声明写的是 <code>Qs[BC][MAXD+1]</code>，而按语义应该是 <code>Qs[BR][MAXD+1]</code>。
+    因为 BR 和 BC 都是 32，数值上等价，但这是个"靠巧合正确"的写法。
+    同理第 188 行的 <code>row0 = blockIdx.x * BC</code>，语义上应该是 <code>* BR</code>。</div>`,
+  draw(t){
+    const tidDemo = 137;
+    const waves = 8;
+    const ph = t * waves;
+    const k = Math.min(waves - 1, Math.floor(ph));
+    const frac = Math.min(1, ph - k);
+
+    const cw = 6, ch = 6;
+    const gx = 60, gy = 128;
+    const sx = 640, sy = 128;
+
+    T('全局显存 Q（block 0 负责的第 0–31 行）', gx, 44, {size:12.5, color:'#4c9aff', w:600});
+    T('共享内存 Qs[32][65]', sx, 44, {size:12.5, color:'#4c9aff', w:600});
+    T('row-major: 地址 = gi*64 + c', gx, 62, {size:10.5, color:'#55637a', mono:true});
+    T('地址 = r*65 + c（stride 65 = 64+1）', sx, 62, {size:10.5, color:'#55637a', mono:true});
+
+    // 全局 Q
+    mat(gx, gy, cw, ch, 32, 64, (r, c) => {
+      const e = r * 64 + c;
+      const wv = Math.floor(e / 256);
+      if (wv < k) return 'rgba(76,154,255,0.34)';
+      if (wv === k) return 'rgba(120,190,255,' + (0.35 + 0.55 * (1 - Math.abs(frac - 0.5) * 1.2)) + ')';
+      return 'rgba(76,154,255,0.08)';
+    });
+    gridFrame(gx, gy, cw, ch, 32, 64, '#4c9aff');
+
+    // 共享 Qs
+    mat(sx, sy, cw, ch, 32, 64, (r, c) => {
+      const e = r * 64 + c;
+      const wv = Math.floor(e / 256);
+      if (wv < k) return 'rgba(76,154,255,0.40)';
+      if (wv === k) return 'rgba(150,210,255,' + (0.30 + 0.60 * frac) + ')';
+      return 'rgba(76,154,255,0.06)';
+    });
+    gridFrame(sx, sy, cw, ch, 32, 64, '#4c9aff');
+
+    // 传送箭头
+    for (let i = 0; i < 3; i++){
+      const yy = gy + 90 + i * 110;
+      arrow(gx + 64 * cw + 12, yy, sx - 14, yy, '#2b5b8c', -26);
+    }
+    T('warp 合并访问 · 每次 128 B', (gx + 64 * cw + sx) / 2, gy + 40,
+      {size:10.5, color:'#4a6a90', align:'center'});
+
+    // 当前 warp 的定位提示
+    const eNow = tidDemo + k * 256;
+    const rNow = Math.floor(eNow / 64), cNow = eNow % 64;
+    // 高亮整行段
+    ctx.save();
+    ctx.strokeStyle = '#ffd580';
+    ctx.lineWidth = 1.6;
+    ctx.strokeRect(gx + 0 - 1, gy + rNow * ch - 1, 64 * cw + 2, ch + 2);
+    ctx.strokeRect(sx + 0 - 1, sy + rNow * ch - 1, 64 * cw + 2, ch + 2);
+    ctx.restore();
+    // 单点
+    ctx.save();
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(gx + cNow * cw, gy + rNow * ch, cw, ch);
+    ctx.fillRect(sx + cNow * cw, sy + rNow * ch, cw, ch);
+    ctx.restore();
+
+    // 底部公式
+    panel(40, 540, 920, 74, {fill:'#0b1119'});
+    T('线程 tid = 137 的第 k = ' + k + ' 个元素：', 60, 566, {size:11.5, color:'#8fb8e0'});
+    const items = [
+      ['e = tid + k*256', String(eNow)],
+      ['r = e >> 6', String(rNow)],
+      ['c = e & 63', String(cNow)],
+      ['gi = 0 + r', String(rNow)],
+      ['全局 = gi*64+c', String(rNow * 64 + cNow)],
+      ['共享 = r*65+c', String(rNow * 65 + cNow)],
+    ];
+    items.forEach((it, i) => {
+      const x = 60 + i * 150;
+      T(it[0], x, 588, {size:10, color:'#55637a', mono:true});
+      T(it[1], x, 606, {size:12.5, color:'#e3b341', mono:true, w:600});
+    });
+  }
+});
+
+/* ---------- S3 初始化 ---------- */
+SC.push({
+  title: '3 · 初始化 m 和 l',
+  hl: ['init'],
+  dur: 5200,
+  info: `
+    <h2>m 的初值是 −∞，不是 0</h2>
+    <div class="sub">if (tid &lt; BR) { mS[tid] = -INFINITY; lS[tid] = 0; }</div>
+    <p>online softmax 需要为每一行维护两个累计量：</p>
+    <ul>
+      <li><code>m[r]</code> —— 到目前为止见过的<b>最大分数</b>，用来当指数的基准，防止 <code>exp</code> 溢出；</li>
+      <li><code>l[r]</code> —— 到目前为止的<b>指数和</b>（分母），最后要拿它去除 O。</li>
+    </ul>
+    <p>为什么 <code>m</code> 必须是 <code>-∞</code>？因为如果初值是 0，那么当某一行的真实分数全都小于 0 时，
+    <code>m</code> 就永远不会被更新成真实最大值，<code>exp(s - 0)</code> 会产生一堆本该更大却被无谓缩小的数——
+    数学上最终比值仍然对（分子分母同尺度），但<b>数值精度白白损失</b>；更糟的是如果分数都在 0 附近，
+    这个"假最大值"会让后面的 alpha 计算出一个 <code>&gt; 1</code> 的缩放因子，把本该稳定的事情搞不稳。</p>
+    <p>用 <code>-∞</code> 则保证 <code>m_new = max(m_old, rowmax)</code> 在第一次一定会被真实值取代。</p>
+    <div class="box"><span class="k">★ 为什么只有 tid &lt; 32 干活</span>
+    因为只有 32 行。让 0–31 号线程一人认领一行，m/l/alpha 这些"行统计量"就天然地和行号对齐了：
+    <code>mS[r]</code> 由 32 号线程写、由全部 256 个线程读，中间靠 <code>__syncthreads()</code> 同步。</div>
+    <div class="box"><span class="k">★ 这里没有同步</span>
+    初始化写在 Qs 装载之后，第一次被读到是在 softmax 阶段（tid&lt;32 自己读自己写的行，且中间隔了
+    好几道 <code>__syncthreads()</code>），所以安全。</div>`,
+  draw(t){
+    T('行统计量：32 个 m，32 个 l', 40, 44, {size:13, color:'#e6edf7', w:600});
+    T('每行一个，放在共享内存里，由 tid 0–31 写入、全部线程读取', 40, 64, {size:11, color:'#55637a'});
+
+    const cw = 26, ch = 30;
+    const ox = 60, oyM = 130, oyL = 230;
+
+    T('mS[0..31]', ox, oyM - 12, {size:11, color:'#e3b341', mono:true});
+    T('lS[0..31]', ox, oyL - 12, {size:11, color:'#39d0d8', mono:true});
+
+    for (let r = 0; r < 32; r++){
+      const lit = Math.min(1, Math.max(0, t * 3 - r * 0.02));
+      const x = ox + r * cw;
+      panel(x + 1, oyM, cw - 2, ch, {fill:'#141a24', stroke: lit > 0.5 ? '#3a2f14' : '#161c26', r:4});
+      T('-∞', x + cw / 2, oyM + 20, {size:11, mono:true, align:'center',
+        color:'#e3b341', alpha: lit});
+      panel(x + 1, oyL, cw - 2, ch, {fill:'#141a24', stroke: lit > 0.5 ? '#123234' : '#161c26', r:4});
+      T('0', x + cw / 2, oyL + 20, {size:11, mono:true, align:'center',
+        color:'#39d0d8', alpha: lit});
+    }
+
+    // 注释
+    const ax = 60, ay = 320;
+    panel(ax, ay, 880, 250, {fill:'#0b1119'});
+    T('为什么不是 0', ax + 16, ay + 28, {size:12, color:'#e6edf7', w:600});
+    const lines = [
+      ['m = 0 时：', '#8fb8e0'],
+      ['    m_new = max(0, rowmax)  →  永远 ≥ 0', '#55637a'],
+      ['    若所有分数都 < 0，m 停在 0，exp(s - 0) 全部偏小', '#55637a'],
+      ['m = -∞ 时：', '#8fb8e0'],
+      ['    m_new = max(-∞, rowmax) = rowmax  →  第一次必然被真实值取代', '#6fdc8c'],
+      ['', ''],
+      ['l = 0 时：', '#8fb8e0'],
+      ['    分母从空开始累加，与 "l = l*alpha + rowsum" 的更新式自洽', '#6fdc8c'],
+    ];
+    lines.forEach((l, i) => {
+      T(l[0], ax + 20, ay + 62 + i * 22, {size:11.5, color:l[1], mono:true, alpha: Math.min(1, Math.max(0, t*3 - 1 - i*0.08))});
+    });
+    T('★ 这两行初值一旦写错，整个 online softmax 的数值稳定性就没了', ax + 20, ay + 236,
+      {size:11, color:'#f0883e', alpha: Math.min(1, Math.max(0, t * 2 - 1))});
+  }
+});
+
+/* ---------- S4 K/V 搬运 ---------- */
+SC.push({
+  title: '4 · 每轮搬 K 和 V',
+  hl: ['kvload'],
+  dur: 9000,
+  info: `
+    <h2>一次地址计算，搬两组数据</h2>
+    <div class="sub">Ks[r][c] = K[(k0+r)*D+c];   Vs[r][c] = V[(k0+r)*D+c];</div>
+    <p>结构和搬 Q 一模一样，只有两个区别：换了个全局偏移 <code>k0</code>，以及必须处理边界。</p>
+    <div class="f">for (int e = tid; e &lt; BC*D; e += THREADS) {
+    const int r = e / D, c = e % D, j = k0 + r;
+    if (j &lt; Sk) {
+        Ks[r][c] = K[(size_t)j * D + c];
+        Vs[r][c] = V[(size_t)j * D + c];
+    } else {
+        Ks[r][c] = 0.0f;
+        Vs[r][c] = 0.0f;
+    }
+}</div>
+    <ul>
+      <li><b>索引关系</b>：<code>r = e&gt;&gt;6</code> 是 K/V 的<b>局部行</b>，<code>j = k0 + r</code> 是
+      <b>全局 key 下标</b>。全局地址化简后同样是线性的：<code>j*D + c = k0*D + e</code>。</li>
+      <li><b>复用 r 和 c</b>：算一次地址派生量，同时喂给 Ks 和 Vs。两条装载指令共用一次整数运算，
+      对指令吞吐是好事。</li>
+      <li><b>边界</b>：Sk 不是 BC 的整数倍时（例如 Sk=48、BC=32），第二轮 r=16..31 会越界。
+      这时<b>必须写 0 而不是跳过</b>——共享内存里留着上一轮的 V，后面 <code>P·V</code> 就会把垃圾混进来。</li>
+    </ul>
+    <div class="box"><span class="k">★ 写 0 之后，这些位置还会不会被算进去？</span>
+    不会。S 计算里有一道 <code>if (gj &gt;= Sk) s = -INFINITY</code>，把越界 key 的分数打成 −∞，
+    后面 <code>exp(-∞ - m) = 0</code>，权重为 0。所以 V 那 0 值乘 0 权重 = 0，不影响结果。
+    写 0 是双保险：既防脏数据，也防 <code>0 × ∞ = NaN</code> 这类边角。<b>两层防护缺一不可。</b></div>
+    <div class="box"><span class="k">★ 为什么不一开始就把整个 K/V 搬进来</span>
+    K/V 是 <code>Sk×D</code>，Sk 可能有几万。共享内存一个 SM 只有 48–228 KB，
+    塞不下。所以只能一轮一轮地来——这就是 <code>k0</code> 循环存在的理由。
+    <b>块大小 BC 的选择，本质上是"共享内存放得下"与"循环次数别太多"之间的折中。</b></div>`,
+  draw(t){
+    const waves = 8;
+    const ph = t * waves;
+    const k = Math.min(waves - 1, Math.floor(ph));
+    const k0 = 0;
+    const cw = 4, ch = 4;
+
+    T('每轮把 K/V 的 32 行搬进共享内存', 40, 44, {size:13, color:'#e6edf7', w:600});
+    T('k0 = 0（Sk=64，共 2 轮：k0 = 0, 32）', 40, 64, {size:11, color:'#55637a'});
+
+    T('K 全局', 60, 100, {size:11.5, color:'#bc8cff', mono:true});
+    T('Ks 共享', 300, 100, {size:11.5, color:'#bc8cff', mono:true});
+    T('V 全局', 60, 330, {size:11.5, color:'#3fb950', mono:true});
+    T('Vs 共享', 300, 330, {size:11.5, color:'#3fb950', mono:true});
+
+    const gKx = 60, gKy = 112, sKx = 300, sKy = 112;
+    const gVx = 60, gVy = 342, sVx = 300, sVy = 342;
+
+    function drawKV(gx, gy, sx, sy, col, rgb){
+      mat(gx, gy, cw, ch, 32, 64, (r, c) => {
+        const e = r * 64 + c, wv = Math.floor(e / 256);
+        if (wv < k) return 'rgba(' + rgb + ',0.34)';
+        if (wv === k) return 'rgba(' + rgb + ',0.9)';
+        return 'rgba(' + rgb + ',0.08)';
+      });
+      gridFrame(gx, gy, cw, ch, 32, 64, col);
+      mat(sx, sy, cw, ch, 32, 64, (r, c) => {
+        const e = r * 64 + c;
+        const wv = Math.floor(e / 256);
+        if (wv < k) return 'rgba(' + rgb + ',0.40)';
+        if (wv === k) return 'rgba(' + rgb + ',' + (0.25 + 0.6 * (ph - k)) + ')';
+        return 'rgba(' + rgb + ',0.06)';
+      });
+      gridFrame(sx, sy, cw, ch, 32, 64, col);
+      arrow(gx + 64 * cw + 10, gy + 64, sx - 10, sy + 64, col, -20);
+    }
+    drawKV(gKx, gKy, sKx, sKy, '#bc8cff', '188,140,255');
+    drawKV(gVx, gVy, sVx, sVy, '#3fb950', '63,185,80');
+
+    // 右侧说明
+    const px = 620, py = 112;
+    panel(px, py, 340, 480, {fill:'#0b1119'});
+    T('当前这一轮', px + 16, py + 28, {size:11, color:'#55637a', letterSpacing:1});
+    T('k0 = ' + k0, px + 16, py + 54, {size:16, color:'#e3b341', mono:true, w:600});
+    T('搬运的 32 行 = key ' + (k0) + ' – ' + (k0 + 31), px + 16, py + 78, {size:10.5, color:'#55637a'});
+
+    const e0 = k * 256;
+    const rL = Math.floor(e0 / 64), cL = e0 % 64;
+    T('第 ' + (k + 1) + '/8 批（每批 256 个元素）', px + 16, py + 118, {size:11, color:'#8fb8e0'});
+    const rows = [
+      ['e 范围', e0 + ' … ' + (e0 + 255)],
+      ['r = e>>6', rL + ' … ' + (rL + 3)],
+      ['c = e&63', '0 … 63'],
+      ['j = k0+r', (k0 + rL) + ' … ' + (k0 + rL + 3)],
+      ['全局偏移', 'j*64+c'],
+    ];
+    rows.forEach((r, i) => {
+      T(r[0], px + 16, py + 148 + i * 26, {size:10.5, color:'#55637a', mono:true});
+      T(r[1], px + 140, py + 148 + i * 26, {size:10.5, color:'#c7d3e4', mono:true});
+    });
+
+    T('边界处理', px + 16, py + 306, {size:11, color:'#8fb8e0'});
+    T('if (j < Sk)  load', px + 16, py + 330, {size:10.5, color:'#6fdc8c', mono:true});
+    T('else       = 0', px + 16, py + 350, {size:10.5, color:'#f0883e', mono:true});
+    T('Sk=64 时本轮不触发；', px + 16, py + 376, {size:10, color:'#55637a'});
+    T('若 Sk=48 则 j=48..63 补 0', px + 16, py + 394, {size:10, color:'#55637a'});
+    T('配合 S 阶段的 -∞ mask 一起生效', px + 16, py + 412, {size:10, color:'#f0883e'});
+
+    // 底部：一轮的流水
+    const bx = 40, by = 590;
+    T('每轮四步：搬 K/V → 算 S → 更新 m,l,α → 更新 O', bx, by + 14,
+      {size:11, color:'#55637a'});
+  }
+});
+
+/* ---------- S5 S 计算 ---------- */
+SC.push({
+  title: '5 · 算 S = Qs·Ksᵀ·scale',
+  hl: ['scomp'],
+  dur: 10000,
+  info: `
+    <h2>1024 个分数，每个都是一次 64 长度的点积</h2>
+    <div class="sub">S[r][j] = Σ_d Qs[r][d] · Ks[j][d]   × scale</div>
+    <p>这是整个 kernel 的算力大头。<b>注意没有转置操作</b>——K 的行本身就是 key，
+    所以 <code>Qs[r][d] * Ks[j][d]</code> 这个形式天然就是 <code>Q·Kᵀ</code>。</p>
+    <div class="f">for (int e = tid; e &lt; BR*BC; e += THREADS) {     // 1024 个，每人 4 个
+    int r = e / BC, j = e % BC;               // r = e>>5, j = e&31
+    float s = 0.0f;
+    for (int d = 0; d &lt; D; ++d) s += Qs[r][d] * Ks[j][d];
+    s *= scale;
+    int gi = row0 + r, gj = k0 + j;
+    if (gj &gt;= Sk) s = -INFINITY;
+    if (causal &amp;&amp; gj &gt; gi) s = -INFINITY;
+    S[r][j] = s;
+}</div>
+
+    <div class="box"><span class="k">★ 索引：e → (r, j)</span>
+    这里被除的是 <code>BC=32</code> 而不是 D。<code>r = e&gt;&gt;5</code>（行，0..31），<code>j = e&amp;31</code>（列，0..31）。<br>
+    <b>一个 warp 刚好算完一整行</b>：tid 0–31 → e=0–31 → r=0，j=0..31。
+    warp 1 算 r=1，以此类推。第一波（k=0）覆盖 r=0..7，第二波 r=8..15，共 4 波。</div>
+
+    <div class="box"><span class="k">★ warp 内两种访问模式</span>
+    <b>Qs[r][d]</b>：warp 里 32 个线程的 r 和 d 都相同 → 同一地址 → <b>broadcast</b>，
+    共享内存一次事务就把值分发给 32 个线程，不构成冲突。<br>
+    <b>Ks[j][d]</b>：d 相同、j 从 0 到 31 → 地址 <code>j*65 + d</code> →
+    bank = <code>(j+d)%32</code> → <b>32 个 bank 刚好铺满</b>。<br>
+    这就是 MAXD+1 的 padding 真正兑现价值的地方。如果 stride 是 64，
+    这行代码会变成 32 路冲突，慢 32 倍。</div>
+
+    <div class="box"><span class="k">★ 关于 scale</span>
+    <code>scale = 1/√D = 1/√64 = 0.125</code>，在 host 端算好、作为参数传进来。
+    为什么不放在 Q 上预乘？因为那样要多一次 <code>Sq×D</code> 的写回；
+    放在点积之后只多 <code>BR×BC</code> 次乘法，便宜得多。<b>scale 的作用是控制方差</b>：
+    Q·K 的每个分量是 D 个 N(0,1) 相乘再求和，方差是 D，除以 √D 后方差回到 1，
+    否则 D 一大，分数就会挤到 softmax 的饱和区，梯度全没了。</div>
+
+    <div class="box"><span class="k">★ 算力账</span>
+    每轮每 block：<code>BR×BC×D = 32×32×64 = 65536</code> 次 FMA。
+    整个问题（非 causal）= <code>2 × Sq×Sk×D = 524288</code> 次 FMA，和 naive 版本<b>完全一样</b>。
+    Flash Attention 省的是显存带宽，不是 FLOPs。真正把 FLOPs 降下来是 causal 跳块和 Tensor Core 的事。</div>`,
+  draw(t){
+    const waves4 = 4;
+    const ph = t * waves4;
+    const k = Math.min(waves4 - 1, Math.floor(ph));
+    const frac = ph - k;
+
+    const dCycle = (t * 64 * 5) % 64;
+    const dCur = Math.floor(dCycle);
+
+    // 当前波的代表元素 (r,j)
+    const e0 = k * 256;
+    const rRep = Math.floor(e0 / 32) + 3;   // 取波内第 4 行做示例
+    const jRep = 11;
+
+    T('S = Qs · Ksᵀ · scale', 40, 44, {size:13, color:'#e6edf7', w:600});
+    T('每个 S[r][j] = Qs 第 r 行 与 Ks 第 j 行的点积', 40, 64, {size:11, color:'#55637a'});
+
+    // Qs
+    const qx = 40, qy = 118, cq = 4;
+    T('Qs [32×64]', qx, 106, {size:10.5, color:'#4c9aff', mono:true});
+    mat(qx, qy, cq, cq, 32, 64, (r, c) => {
+      if (r === rRep) return c === dCur ? '#cfe6ff' : 'rgba(76,154,255,0.72)';
+      const inWave = r >= Math.floor(k * 256 / 32) && r < Math.floor(k * 256 / 32) + 8;
+      return inWave ? 'rgba(76,154,255,0.30)' : 'rgba(76,154,255,0.10)';
+    });
+    gridFrame(qx, qy, cq, cq, 32, 64, '#4c9aff');
+
+    // Ks
+    const kx = 210, ky = 118;
+    T('Ks [32×64]', kx, 106, {size:10.5, color:'#bc8cff', mono:true});
+    mat(kx, ky, cq, cq, 32, 64, (r, c) => {
+      if (r === jRep) return c === dCur ? '#e6d6ff' : 'rgba(188,140,255,0.72)';
+      const inWave = r >= Math.floor(k * 256 / 32) && r < Math.floor(k * 256 / 32) + 8;
+      return inWave ? 'rgba(188,140,255,0.30)' : 'rgba(188,140,255,0.10)';
+    });
+    gridFrame(kx, ky, cq, cq, 32, 64, '#bc8cff');
+
+    arrow(qx + 64 * cq + 8, qy + 100, kx - 8, ky + 100, '#4c9aff', 0);
+    arrow(kx + 64 * cq + 8, ky + 100, 470, ky + 100, '#e3b341', 0);
+
+    // S
+    const sx = 478, sy = 118, cs = 7;
+    T('S [32×32]', sx, 106, {size:10.5, color:'#e3b341', mono:true});
+    mat(sx, sy, cs, cs, 32, 32, (r, c) => {
+      const e = r * 32 + c;
+      const wv = Math.floor(e / 256);
+      const v = ST0.S[r][c];
+      if (wv < k) return heat(normS(v));
+      if (wv === k) return heat(normS(v));
+      return '#0f1520';
+    });
+    gridFrame(sx, sy, cs, cs, 32, 32, '#e3b341');
+    // 本波 8 行框
+    ctx.save();
+    ctx.strokeStyle = '#ffd580';
+    ctx.lineWidth = 1.5;
+    ctx.globalAlpha = 0.9;
+    ctx.strokeRect(sx - 2, sy + k * 8 * cs - 1, 32 * cs + 4, 8 * cs + 2);
+    ctx.restore();
+    T('第 ' + (k + 1) + '/4 波：r = ' + (k * 8) + '..' + (k * 8 + 7),
+      sx, sy + 32 * cs + 18, {size:10.5, color:'#ffd580', mono:true});
+
+    // 右侧点积细节
+    const px = 720, py = 106;
+    panel(px, py, 246, 404, {fill:'#0b1119'});
+    T('示例：r=' + rRep + ', j=' + jRep, px + 14, py + 24, {size:11, color:'#e6edf7', w:600, mono:true});
+    T('Qs[' + rRep + '][*] · Ks[' + jRep + '][*]', px + 14, py + 44, {size:10, color:'#55637a', mono:true});
+
+    // 两条 strip
+    function strip(y, row, col, label){
+      T(label, px + 14, y - 4, {size:9.5, color: col, mono:true});
+      for (let d = 0; d < 64; d++){
+        const v = row[d];
+        const on = d === dCur;
+        ctx.fillStyle = on ? '#fff' : (d < dCur ? col : '#1d2836');
+        ctx.globalAlpha = on ? 1 : (d < dCur ? 0.85 : 0.4);
+        ctx.fillRect(px + 14 + d * 3.3, y, 3, 14);
+      }
+      ctx.globalAlpha = 1;
+    }
+    const qRow = []; for (let d = 0; d < 64; d++) qRow.push(Qv[(ROW0 + rRep) * 64 + d]);
+    const kRow = []; for (let d = 0; d < 64; d++) kRow.push(Kv[(0 + jRep) * 64 + d]);
+    strip(py + 78, qRow, '#4c9aff', 'Qs[' + rRep + ']');
+    strip(py + 122, kRow, '#bc8cff', 'Ks[' + jRep + ']');
+
+    let acc = 0; for (let d = 0; d <= dCur; d++) acc += qRow[d] * kRow[d];
+    T('d = ' + dCur, px + 14, py + 168, {size:11, color:'#8fb8e0', mono:true});
+    T('s = ' + acc.toFixed(3), px + 90, py + 168, {size:12, color:'#e3b341', mono:true, w:600});
+    T('× scale(0.125) = ' + (acc * SCALE).toFixed(4), px + 14, py + 190,
+      {size:11, color:'#f0b866', mono:true});
+
+    // 最终值
+    const finalS = ST0.S[rRep][jRep];
+    T('最终 S[' + rRep + '][' + jRep + ']', px + 14, py + 226, {size:10, color:'#55637a'});
+    T(finalS.toFixed(4), px + 14, py + 250, {size:18, color:'#e3b341', mono:true, w:600});
+
+    T('索引', px + 14, py + 288, {size:10, color:'#55637a', letterSpacing:1});
+    const rows = [
+      ['e = tid+i*256', '0..1023'],
+      ['r = e>>5', String(rRep)],
+      ['j = e&31', String(jRep)],
+      ['共享地址', String(rRep * 32 + jRep)],
+      ['warp 覆盖', '一整行 S'],
+    ];
+    rows.forEach((r, i) => {
+      T(r[0], px + 14, py + 310 + i * 20, {size:10, color:'#55637a', mono:true});
+      T(r[1], px + 130, py + 310 + i * 20, {size:10, color:'#9fd0ff', mono:true});
+    });
+
+    // 底部：访问模式
+    panel(40, 540, 660, 72, {fill:'#0b1119'});
+    T('warp 内访问模式', 56, 562, {size:10.5, color:'#55637a'});
+    T('Qs[r][d]', 56, 584, {size:11, color:'#4c9aff', mono:true});
+    T('同一地址 → broadcast', 130, 584, {size:11, color:'#6fdc8c'});
+    T('Ks[j][d]', 330, 584, {size:11, color:'#bc8cff', mono:true});
+    T('j*65+d → bank (j+d)%32 全不同 ✓', 400, 584, {size:11, color:'#6fdc8c'});
+    T('若 stride=64 就会变成 32 路冲突', 56, 604, {size:10, color:'#f0883e'});
+  }
+});
+
+/* ---------- S6 mask ---------- */
+SC.push({
+  title: '6 · 边界 mask 与 causal mask',
+  hl: ['scomp'],
+  dur: 8000,
+  info: `
+    <h2>把不该看的 key 打成 −∞</h2>
+    <div class="sub">if (gj &gt;= Sk) s = -INFINITY;   if (causal &amp;&amp; gj &gt; gi) s = -INFINITY;</div>
+    <p>两道 mask，原理完全一样：<b>把分数设成 −∞，让它在 softmax 里自动变成 0 权重</b>。</p>
+    <ul>
+      <li><b>越界 mask</b>：<code>gj &gt;= Sk</code>。当 Sk 不是 BC 的整数倍时，最后一个 tile 会多出一些
+      根本没有对应 key 的槽位。它们的 K 已经被填成 0，点积是 0——但 0 是一个合法分数，
+      如果不 mask 掉，它会分到一份真实的权重，把结果拉偏。</li>
+      <li><b>causal mask</b>：<code>gj &gt; gi</code>。自回归生成时第 i 个 token 只能看 0..i 的 token。
+      注意判断用的是<b>全局下标</b> <code>gi</code> 和 <code>gj</code>，而不是 tile 内的局部行号——
+      因为 mask 的形状取决于这块 tile 在整个矩阵里的位置。</li>
+    </ul>
+    <div class="box"><span class="k">★ −∞ 为什么能工作</span>
+    <code>exp(−∞ − m) = exp(−∞) = 0</code>。权重为 0，<code>P·V</code> 里这一项直接消失，
+    行和 l 也不会把它算进去。<br>
+    如果图省事写成 <code>s = 0</code> 或者"跳过不写"，就全错了：0 分意味着 <b>高权重</b>
+    （相对其他负数分数而言），这是最经典的错误写法。</div>
+    <div class="box"><span class="k">★ causal 下的整块浪费</span>
+    看右边的图：block 0 管第 0–31 行，第二轮 <code>k0=32</code> 覆盖 key 32–63。
+    对这些行来说，<b>所有</b> gj 都大于 gi，整块 tile 全被 mask。这一轮的计算（32×32×64 次 FMA）
+    完全是白做的——只是结果会被 alpha=1、P=0 悄悄吸收掉，不影响正确性。<br>
+    真正的 Flash Attention 实现会算出 causal 的块上界，直接跳过这些 tile。这能省掉近一半的算力。</div>
+    <div class="box"><span class="k">★ 全 mask 行的 NaN 风险</span>
+    如果某一行<b>所有</b> key 都被 mask（只有 Sq &gt; Sk 的 causal 才可能），
+    那么 <code>m_new = −∞</code>，<code>exp(−∞ − (−∞)) = NaN</code>。
+    第 236 行的 <code>(m_old == -INFINITY) ? 0</code> 只救了 alpha，没救 P。
+    Sq ≤ Sk 时不会出现，但这是个真实的边界。</div>`,
+  draw(t){
+    const cx = 130, cy = 110, cs = 11;
+    T('causal mask 生效后的 S（block 0, 两轮拼起来）', 40, 44, {size:13, color:'#e6edf7', w:600});
+    T('全局下标：gi = 行（query），gj = 列（key）', 40, 64, {size:11, color:'#55637a'});
+
+    // 拼成 32x64 的完整视图
+    const cols = 64;
+    const sweep = Math.min(1, t * 1.6) * 64;
+    for (let r = 0; r < 32; r++){
+      for (let c = 0; c < cols; c++){
+        const gi = r, gj = c;
+        const masked = gj > gi;
+        const x = cx + c * cs, y = cy + r * cs;
+        if (masked){
+          const reveal = Math.max(0, Math.min(1, sweep - c * 1.2));
+          ctx.fillStyle = '#2a1114';
+          ctx.globalAlpha = 0.35 + 0.35 * reveal;
+          ctx.fillRect(x, y, cs, cs);
+          ctx.globalAlpha = 0.55 * reveal;
+          ctx.strokeStyle = '#f85149';
+          ctx.beginPath();
+          ctx.moveTo(x + 3, y + 3); ctx.lineTo(x + cs - 3, y + cs - 3);
+          ctx.moveTo(x + cs - 3, y + 3); ctx.lineTo(x + 3, y + cs - 3);
+          ctx.stroke();
+        } else {
+          const v = (gj < 32) ? ST0.S[r][gj] : ST1.S[r][gj - 32];
+          ctx.fillStyle = heat(normS(v));
+          ctx.globalAlpha = 1;
+          ctx.fillRect(x, y, cs, cs);
+        }
+      }
+    }
+    ctx.globalAlpha = 1;
+    gridFrame(cx, cy, cs, cs, 32, 64, '#e3b341');
+
+    // 两块 tile 的分界
+    ctx.save();
+    ctx.strokeStyle = '#ffd580';
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([4, 3]);
+    ctx.strokeRect(cx - 1, cy - 1, 32 * cs + 2, 32 * cs + 2);
+    ctx.restore();
+    T('tile k0=0（key 0–31）', cx + 4, cy + 32 * cs + 18, {size:10.5, color:'#ffd580', mono:true});
+    T('tile k0=32（key 32–63）', cx + 32 * cs + 4, cy + 32 * cs + 18, {size:10.5, color:'#f85149', mono:true});
+    T('← 整块被 mask，白算', cx + 32 * cs + 176, cy + 32 * cs + 18, {size:10.5, color:'#f85149'});
+
+    // 对角线标记
+    ctx.save();
+    ctx.strokeStyle = '#ffffffaa';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(cx + 32 * cs, cy + 32 * cs);
+    ctx.stroke();
+    ctx.restore();
+    T('gi = gj', cx - 44, cy + 30 * cs + 4, {size:10, color:'#55637a', mono:true, align:'right'});
+
+    // 右侧说明
+    const px = 830, py = 110;
+    panel(px, py, 136, 300, {fill:'#0b1119'});
+    T('图例', px + 12, py + 22, {size:10, color:'#55637a'});
+    ctx.fillStyle = heat(0.9); ctx.fillRect(px + 12, py + 36, 16, 12);
+    T('可见', px + 36, py + 46, {size:10, color:'#c7d3e4'});
+    ctx.fillStyle = '#2a1114'; ctx.fillRect(px + 12, py + 58, 16, 12);
+    T('−∞', px + 36, py + 68, {size:10, color:'#f85149', mono:true});
+    T('mask 后', px + 12, py + 96, {size:9.5, color:'#55637a'});
+    T('权重 = 0', px + 12, py + 112, {size:9.5, color:'#55637a'});
+
+    T('visible', px + 12, py + 146, {size:9.5, color:'#55637a'});
+    T('= 1+2+…+32', px + 12, py + 164, {size:10, color:'#6fdc8c', mono:true});
+    T('+ 32×32/2', px + 12, py + 182, {size:10, color:'#6fdc8c', mono:true});
+    T('≈ 1/2 的算力', px + 12, py + 202, {size:9.5, color:'#f0883e'});
+    T('被浪费', px + 12, py + 220, {size:9.5, color:'#f0883e'});
+
+    // 底部代码
+    panel(40, 500, 920, 112, {fill:'#0b1119'});
+    T('if (gj >= Sk)  s = -INFINITY;   // 越界：K 已被填 0，但 0 是合法分数，必须 mask', 56, 526,
+      {size:11.5, color:'#8fb8e0', mono:true});
+    T('if (causal && gj > gi) s = -INFINITY;  // 因果：用全局下标，不是 tile 内局部编号', 56, 550,
+      {size:11.5, color:'#8fb8e0', mono:true});
+    T('exp(-INF - m) = 0   →   P = 0  →  该项在 P·V 和行和 l 中自动消失', 56, 580,
+      {size:11.5, color:'#6fdc8c', mono:true});
+    T('写成 s = 0 是错的：0 分反而是高权重', 56, 600,
+      {size:11.5, color:'#f0883e', mono:true});
+  }
+});
+
+/* ---------- S7 online softmax ---------- */
+SC.push({
+  title: '7 · online softmax：m、l、alpha',
+  hl: ['softmax'],
+  dur: 12000,
+  info: `
+    <h2>整份代码的核心：把 softmax 改造成可分块累加</h2>
+    <div class="sub">m_new = max(m_old, rowmax) · alpha = exp(m_old − m_new) · l = l·alpha + rowsum</div>
+    <p>普通 softmax 必须<b>先看完一整行</b>才知道最大值，才能算 <code>exp(s−m)</code>。
+    但 Flash Attention 一次只看得到 32 个 key，看不到整行。<b>online softmax 的办法是：
+    边看边改基准，并且把已经算好的东西按新基准重新缩放。</b></p>
+    <div class="f">m_new = max(m_old, rowmax)          // 基准只增不减
+alpha = exp(m_old - m_new)          // ≤ 1，把旧结果换算到新基准
+P     = exp(S - m_new)              // 本轮权重
+l     = l_old * alpha + rowsum(P)   // 分母同样要换算
+O     = O * alpha + P · V           // 分子也一样</div>
+    <p>为什么这样是对的？因为 softmax 的分子分母<b>同时乘任意常数都不变</b>：</p>
+    <div class="f">softmax(s)_j = exp(s_j - M) / Σ exp(s_i - M)     对任意 M 成立</div>
+    <p>所以基准 M 可以在计算过程中随时换。<code>alpha</code> 就是"旧基准换到新基准"的换算系数：
+    <code>exp(s - m_old) × alpha = exp(s - m_old) × exp(m_old - m_new) = exp(s - m_new)</code>。
+    历史结果的每一项都乘上 alpha，就和新基准下的结果对齐了。</p>
+
+    <div class="box"><span class="k">★ 两个特判的用意</span>
+    <b><code>alpha = (m_old == -INFINITY) ? 0 : exp(m_old - m_new)</code></b><br>
+    第一轮时 <code>m_old = −∞</code>。如果直接算 <code>exp(−∞ − m_new)</code>，
+    当 m_new 有限时结果是 0（正确，历史为空、不需要缩放）；
+    但当 m_new 也是 −∞（整行被 mask）时就是 <code>−∞ − (−∞) = NaN</code>。
+    写死成 0 把这条路径堵上了。<br><br>
+    <b><code>lS[r] = lS[r] * alpha + sum</code></b><br>
+    旧的 l 也必须乘 alpha。只更新分子不更新分母是最常见的 bug——
+    这样算出来的比值就错了，而且错得很隐蔽（causal=0 且行内最大值不变时，alpha=1，
+    这个 bug 根本不会暴露）。</div>
+
+    <div class="box"><span class="k">★ 这一数值为什么真实</span>
+    画面上是演示数据真实跑出来的：第一轮（k0=0）m 从 −∞ 变成该 tile 的行最大值，
+    alpha 因特判为 0；第二轮（k0=32）如果新 tile 的最大值更大，你就能看到
+    alpha &lt; 1，而 l 和 O 都要一起缩放。为了让这个效果明显，演示挑的是
+    <b>两轮之间最大值变化最大的那一行</b>（r = ${DEMO_R}）。</div>`,
+  draw(t){
+    const phase = t < 0.5 ? 0 : 1;
+    const lt = phase === 0 ? t * 2 : (t - 0.5) * 2;
+    const st = SIM.steps[phase];
+    const r = DEMO_R;
+
+    const bx = 70, bw = 24, bh = 150, by = 180;
+
+    T('行 r = ' + r + '（block 0 的第 ' + r + ' 行，gi = ' + r + '）', 40, 44,
+      {size:13, color:'#e6edf7', w:600});
+    T(phase === 0 ? '第 1 轮：k0 = 0，处理 key 0–31'
+                  : '第 2 轮：k0 = 32，处理 key 32–63',
+      40, 64, {size:11.5, color: phase === 0 ? '#6fdc8c' : '#e3b341', mono:true});
+
+    // 条形图：S 值（左）与 P 值（右）
+    const raw = st.S[r];
+    const P = st.P[r];
+    const mNew = st.mNew[r];
+    const reveal = Math.min(1, lt * 1.6);
+
+    // S bars
+    T('S[r][j]（原始分数）', bx, by - 14, {size:10.5, color:'#8fb8e0'});
+    const sMin = Math.min.apply(null, Array.from(raw));
+    const sMax = Math.max.apply(null, Array.from(raw));
+    for (let j = 0; j < 32; j++){
+      const v = raw[j];
+      const hgt = isFinite(v) ? Math.max(2, (v - sMin + 0.5) / (sMax - sMin + 1) * (bh - 20)) : 4;
+      const x = bx + j * bw;
+      const shown = j < 32 * reveal;
+      ctx.fillStyle = heat(normS(v));
+      ctx.globalAlpha = shown ? 1 : 0.1;
+      ctx.fillRect(x, by + bh - hgt, bw - 4, hgt);
+      if (shown && (j % 4 === 0 || j === 31)){
+        T(v.toFixed(1), x + (bw - 4) / 2, by + bh - hgt - 5,
+          {size:8.5, color:'#55637a', mono:true, align:'center', alpha: shown});
+      }
+    }
+    ctx.globalAlpha = 1;
+
+    // m 线
+    if (isFinite(mNew) && reveal > 0.9){
+      const my = by + bh - (mNew - sMin + 0.5) / (sMax - sMin + 1) * (bh - 20);
+      ctx.save();
+      ctx.strokeStyle = '#e3b341';
+      ctx.setLineDash([5, 4]);
+      ctx.lineWidth = 1.4;
+      ctx.beginPath(); ctx.moveTo(bx - 4, my); ctx.lineTo(bx + 32 * bw - 4, my); ctx.stroke();
+      ctx.restore();
+      T('m_new = ' + mNew.toFixed(3), bx + 32 * bw + 6, my + 4,
+        {size:10.5, color:'#e3b341', mono:true});
+    }
+
+    // P bars（第二轮，右半边）
+    if (phase === 1 || (phase === 0 && lt > 0.55)){
+      const py = 420;
+      T('P = exp(S − m_new)   （权重，行和 = ' + st.rowsum[r].toFixed(4) + '）',
+        bx, py - 10, {size:10.5, color:'#f0b866'});
+      const pMax = Math.max.apply(null, Array.from(P));
+      const prev = (phase === 0) ? 0 : Math.min(1, (lt - 0.2) * 2);
+      for (let j = 0; j < 32; j++){
+        const hgt = Math.max(1, P[j] / pMax * 90);
+        const x = bx + j * bw;
+        ctx.fillStyle = phase === 0 ? '#d29922' : '#e3b341';
+        ctx.globalAlpha = (j / 32 < prev) ? 0.95 : 0.08;
+        ctx.fillRect(x, py + 96 - hgt, bw - 4, hgt);
+      }
+      ctx.globalAlpha = 1;
+      // Σ 标记
+      T('Σ = ' + st.rowsum[r].toFixed(4), bx + 32 * bw + 6, py + 96,
+        {size:10.5, color:'#f0b866', mono:true});
+    }
+
+    // 右侧数字面板
+    const px = 870;
+    panel(px, 120, 96, 400, {fill:'#0b1119'});
+    const showA = Math.min(1, Math.max(0, lt * 2 - 0.6));
+    const pairs = [
+      ['m_old', st.mOld[r], '#8fb8e0'],
+      ['rowmax', st.rowmax[r], '#8fb8e0'],
+      ['m_new', st.mNew[r], '#e3b341'],
+      ['alpha', st.alpha[r], '#f0883e'],
+      ['l_old', st.lOld[r], '#8fb8e0'],
+      ['rowsum', st.rowsum[r], '#8fb8e0'],
+      ['l_new', st.lNew[r], '#39d0d8'],
+    ];
+    pairs.forEach((p, i) => {
+      const y = 146 + i * 52;
+      T(p[0], px + 10, y, {size:9.5, color:'#55637a', mono:true});
+      const v = p[1];
+      const s = !isFinite(v) ? '−∞' : (Math.abs(v) < 0.001 && v !== 0 ? v.toExponential(2) : v.toFixed(4));
+      T(s, px + 10, y + 20, {size:11.5, color:p[2], mono:true, alpha: 0.3 + 0.7 * showA});
+    });
+
+    // 底部公式
+    panel(40, 552, 920, 66, {fill:'#0b1119'});
+    T('m_new = max(m_old, rowmax)', 60, 576, {size:11, color:'#8fb8e0', mono:true});
+    T('alpha = exp(m_old − m_new)', 60, 598, {size:11, color:'#f0883e', mono:true});
+    T('l = l_old × alpha + ΣP', 370, 576, {size:11, color:'#39d0d8', mono:true});
+    T('O = O × alpha + P·V', 370, 598, {size:11, color:'#39d0d8', mono:true});
+    T('基准换了，历史结果全部按 alpha 换算 → 等价于一开始就用 m_new 做基准',
+      650, 588, {size:10.5, color:'#55637a'});
+  }
+});
+
+/* ---------- S8 O 累加 ---------- */
+SC.push({
+  title: '8 · 累加 O（寄存器里的 8 个累加器）',
+  hl: ['oacc'],
+  dur: 10000,
+  info: `
+    <h2>acc[8] 在寄存器里跨轮存活</h2>
+    <div class="sub">acc[k] = acc[k]·alphaS[r] + Σ_j S[r][j] · Vs[j][d]</div>
+    <p>这是 Flash Attention 的第二个关键点：<b>输出 O 常驻寄存器，从不中间写回显存</b>。
+    每个线程负责 <code>BR×D/256 = 8</code> 个输出元素，用 8 个 float 寄存器累加，
+    循环结束后才一次性写回。</p>
+
+    <div class="box"><span class="k">★ 索引映射：每个线程负责哪 8 个格子</span>
+    <code>e = tid + k·256</code>，<code>r = e/64</code>，<code>d = e%64</code>。<br>
+    代入 D=64：<code>r = tid/64 + 4k</code>，<code>d = tid%64</code>。<br>
+    <b>列号 d 是固定的！</b>8 个元素 = 同一列、行号相隔 4。<br>
+    例如 tid=137：d=9，行 r = 2, 6, 10, 14, 18, 22, 26, 30。</div>
+
+    <div class="box"><span class="k">★ 这个映射带来的两点</span>
+    <b>好处</b>：同一线程的 8 个元素共用 <code>Vs[j][d]</code>（同一列），
+    共享内存的读取有 8 倍的复用潜力。<br>
+    <b>坏处</b>：当前的循环顺序是 <code>k</code> 在外、<code>j</code> 在内，
+    于是 <code>Vs[j][d]</code> 在每个 k 里都要重新读一次，<b>同一列被读了 8 遍</b>。
+    把两层循环对调（j 在外、k 在内，把 8 个 acc 一起推进一步）就能省掉 7/8 的 Vs 读取。
+    这是这段代码最直接的优化点。</div>
+
+    <div class="box"><span class="k">★ 为什么必须先乘 alpha 再累加</span>
+    <code>acc[k] * a</code> 这一步是在<b>换算历史结果</b>。上一轮累加的 O 是用旧基准
+    <code>m_old</code> 算出来的，这一轮基准变成 <code>m_new</code>，所以整体要乘
+    <code>alpha = exp(m_old − m_new)</code>。<br>
+    如果顺序写反（先加新的再乘 alpha），新的那一项会被多缩一次，结果就错了。
+    这和第 243 行 <code>lS[r] = lS[r] * alpha + sum</code> 是同一个道理——<b>分母和分子必须同步换算</b>。</div>
+
+    <div class="box"><span class="k">★ bank 检查</span>
+    内层读 <code>Vs[j][d]</code>：warp 内 j 相同、d = 0..31 不同，地址 <code>j*65 + d</code>，
+    bank = <code>(j+d)%32</code>，32 个线程全不同 → 无冲突。<br>
+    读 <code>S[r][j]</code>：warp 内 r、j 都相同 → broadcast。<br>
+    这一段是这份 kernel 里访存最舒服的地方。</div>`,
+  draw(t){
+    const r = DEMO_R;
+    const tid = 137;
+    const d = tid % 64;
+    const rowsOfThread = [];
+    for (let k = 0; k < 8; k++) rowsOfThread.push(Math.floor((tid + k * 256) / 64));
+
+    T('线程 tid = 137 的 8 个累加器', 40, 44, {size:13, color:'#e6edf7', w:600});
+    T('d = tid % 64 = ' + d + '（固定），r = tid/64 + 4k', 40, 64, {size:11, color:'#55637a', mono:true});
+
+    const st = SIM.steps[0];
+    const jSweep = Math.min(1, t * 1.4) * 32;
+
+    // 左：P 行
+    const px = 44, py = 130;
+    T('S[r][j] 已经是 P（行 r=' + r + '）', px, py - 10, {size:10.5, color:'#f0b866'});
+    const pRow = st.P[r];
+    const pMax = Math.max.apply(null, Array.from(pRow));
+    for (let j = 0; j < 32; j++){
+      const h = Math.max(1, pRow[j] / pMax * 70);
+      ctx.fillStyle = j < jSweep ? '#e3b341' : '#2a2418';
+      ctx.fillRect(px + j * 12, py + 80 - h, 10, h);
+    }
+    T('j →', px, py + 98, {size:9.5, color:'#55637a'});
+
+    // 中：Vs 网格
+    const vx = 460, vy = 120, cv2 = 5;
+    T('Vs [32×64]，锁定第 ' + d + ' 列', vx, vy - 10, {size:10.5, color:'#3fb950'});
+    mat(vx, vy, cv2, cv2, 32, 64, (rr, cc) => {
+      if (cc === d) return rr < jSweep ? '#8ef0a4' : '#2e6b3a';
+      return 'rgba(63,185,80,0.14)';
+    });
+    gridFrame(vx, vy, cv2, cv2, 32, 64, '#3fb950');
+    // 列指针
+    const jCur = Math.min(31, Math.floor(jSweep));
+    ctx.save();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(vx - 6, vy + jCur * cv2);
+    ctx.lineTo(vx + 64 * cv2 + 6, vy + jCur * cv2);
+    ctx.stroke();
+    ctx.restore();
+    T('j = ' + jCur, vx + 64 * cv2 + 12, vy + jCur * cv2 + 4, {size:10, color:'#fff', mono:true});
+
+    // 右：acc[8]
+    const ax = 820, ay = 120;
+    T('acc[0..7]（寄存器）', ax, ay - 10, {size:10.5, color:'#39d0d8'});
+    const a = st.alpha[r];
+    for (let k = 0; k < 8; k++){
+      const rr = rowsOfThread[k];
+      const y = ay + k * 42;
+      const active = rr === r;
+      panel(ax, y, 150, 34, {fill: active ? '#0e2430' : '#0f1621', stroke: active ? '#39d0d8' : '#1e2836', r:5});
+      T('acc[' + k + ']', ax + 8, y + 14, {size:9.5, color:'#55637a', mono:true});
+      T('row ' + rr, ax + 8, y + 27, {size:9, color:'#3b475a', mono:true});
+      // 部分和
+      let part = 0;
+      for (let j = 0; j < Math.min(32, Math.floor(jSweep)); j++) part += st.P[rr][j] * Vv[(0 + j) * 64 + d];
+      const val = part.toFixed(3);
+      T(val, ax + 140, y + 21, {size:10.5, color: active ? '#8ef0e8' : '#4a7a84', mono:true, align:'right'});
+    }
+    T('α = ' + a.toFixed(4), ax, ay + 8 * 42 + 6, {size:10.5, color:'#f0883e', mono:true});
+
+    // 底部
+    panel(40, 552, 920, 66, {fill:'#0b1119'});
+    T('acc[k] = acc[k] × alphaS[r]  +  Σ_j S[r][j] × Vs[j][d]', 60, 578,
+      {size:12, color:'#8fb8e0', mono:true});
+    T('★ 先缩放历史，再累加本轮 —— 顺序反了就错', 60, 600, {size:10.5, color:'#f0883e'});
+    T('★ 8 个 acc 共用同一列 Vs[j][' + d + ']，可省 7/8 的读取（循环对调）', 500, 600,
+      {size:10.5, color:'#55637a'});
+  }
+});
+
+/* ---------- S9 写回 ---------- */
+SC.push({
+  title: '9 · 写回 O：除以 l',
+  hl: ['write'],
+  dur: 7000,
+  info: `
+    <h2>循环结束后只做一次除法</h2>
+    <div class="sub">O[gi*D + d] = acc[k] / lS[r]</div>
+    <p>整个 kernel 里，除法只出现在这一行。<b>把归一化推迟到最后</b>是 online softmax 的标准做法：
+    过程中只需要维护"未归一化的分子 O"和"分母 l"，两者都用完全相同的 alpha 缩放，
+    最后的比值自然正确。如果每轮都除一次，不仅要多做 <code>grid×Sk/BC</code> 倍的除法，
+    还会引入更多舍入误差。</p>
+    <div class="f">地址推导：
+  O 的第 gi 行第 d 列  →  gi*D + d
+  gi = row0 + r,  e = r*D + d
+  →  gi*D + d = (row0 + r)*D + d = row0*D + r*D + d = row0*D + e</div>
+    <p>和读入的阶段完全对称——读的时候是 <code>row0*D + tid + k*256</code>，
+    写的时候是同一个式子。因为全程用同一个 <code>e</code> 派生 <code>(r,d)</code>，
+    <b>每个线程的 8 个 acc 元素和它读入时负责的 8 个位置一一对应</b>。</p>
+    <div class="box"><span class="k">★ 两处边界</span>
+    <code>if (e &gt;= BR*D) break;</code> —— 这里用 <code>break</code> 而不是 <code>continue</code>：
+    <code>e</code> 随 k 单调递增，一旦越界后面全部越界，break 可以少做 7 次判断。<br>
+    <code>if (gi &lt; Sq)</code> —— 最后一个 block 可能有多余的行（Sq 不是 32 的倍数），
+    这些行的 acc 是从 <code>Qs</code> 的 0 填充行算出来的，不能写到 O 里去。</div>
+    <div class="box"><span class="k">★ 合并写</span>
+    warp 内 <code>d</code> 连续（tid 0–31 → d = 0..31），全局地址也连续 →
+    32 个 float = 128 字节 = 一次写事务。和读入一样漂亮。</div>
+    <div class="box"><span class="k">★ 这份实现的一个前提</span>
+    <code>acc[8]</code> 里的 <code>8</code> 是硬编码的，它等于
+    <code>BR×D/THREADS</code>。这意味着<b>只有 D ≤ 64 时成立</b>（32×64/256 = 8；
+    D=128 就需要 16 个寄存器）。要支持更大的 D，得把 acc 的容量做成模板参数，
+    或者干脆换一种 tile 划分。</div>`,
+  draw(t){
+    const waves = 8;
+    const ph = t * waves;
+    const k = Math.min(waves - 1, Math.floor(ph));
+    const frac = ph - k;
+    const st = SIM.steps[1];
+
+    T('acc → O：最后一次搬运', 40, 44, {size:13, color:'#e6edf7', w:600});
+    T('全局地址 = row0*64 + e，与读入完全对称', 40, 64, {size:11, color:'#55637a', mono:true});
+
+    const tid = 137;
+    const dCol = tid % 64;
+    const rowsOf = [];
+    for (let kk = 0; kk < 8; kk++) rowsOf.push(Math.floor((tid + kk * 256) / 64));
+
+    // acc 列
+    const ax = 60, ay = 120;
+    T('寄存器 acc[8] → ÷ lS[r]', ax, ay - 10, {size:10.5, color:'#39d0d8'});
+    for (let kk = 0; kk < 8; kk++){
+      const on = kk === k;
+      const rr = rowsOf[kk];
+      panel(ax, ay + kk * 44, 170, 36, {
+        fill: on ? '#0e2430' : '#0f1621',
+        stroke: on ? '#39d0d8' : '#1e2836', r:5
+      });
+      T('acc[' + kk + ']', ax + 8, ay + kk * 44 + 15, {size:9.5, color:'#55637a', mono:true});
+      T('r=' + rr + ' d=' + dCol, ax + 8, ay + kk * 44 + 29, {size:9, color:'#3b475a', mono:true});
+      const fin = st.O[rr * 64 + dCol] / st.lNew[rr];
+      T(fin.toFixed(4), ax + 162, ay + kk * 44 + 23,
+        {size:10, color: on ? '#8ef0e8' : '#4a7a84', mono:true, align:'right'});
+    }
+
+    // O 网格
+    const ox = 500, oy = 120, co = 5;
+    T('O [32×64]（block 0 的 32 行）', ox, oy - 10, {size:10.5, color:'#39d0d8'});
+    mat(ox, oy, co, co, 32, 64, (r, c) => {
+      const e = r * 64 + c;
+      const wv = Math.floor(e / 256);
+      if (wv < k) return 'rgba(57,208,216,0.55)';
+      if (wv === k) return 'rgba(140,240,245,' + (0.35 + 0.55 * frac) + ')';
+      return 'rgba(57,208,216,0.06)';
+    });
+    gridFrame(ox, oy, co, co, 32, 64, '#39d0d8');
+
+    // 当前线程
+    const eNow = tid + k * 256;
+    const rNow = Math.floor(eNow / 64), cNow = eNow % 64;
+    ctx.save();
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 1.6;
+    ctx.strokeRect(ox + cNow * co - 1, oy + rNow * co - 1, co + 2, co + 2);
+    ctx.restore();
+
+    for (let i = 0; i < 3; i++){
+      arrow(ax + 180, ay + 20 + i * 110, ox - 12, oy + 40 + i * 110, '#39d0d8', 40);
+    }
+
+    // 右侧数字
+    const px = 850;
+    panel(px, 120, 110, 220, {fill:'#0b1119'});
+    T('tid=137', px + 10, 142, {size:9.5, color:'#55637a', mono:true});
+    T('k=' + k, px + 10, 166, {size:13, color:'#8fb8e0', mono:true, w:600});
+    T('e=' + eNow, px + 10, 188, {size:10, color:'#9fd0ff', mono:true});
+    T('r=' + rNow, px + 10, 208, {size:10, color:'#9fd0ff', mono:true});
+    T('d=' + cNow, px + 10, 228, {size:10, color:'#9fd0ff', mono:true});
+    T('addr', px + 10, 256, {size:9, color:'#55637a', mono:true});
+    T(String(rNow * 64 + cNow), px + 10, 274, {size:11, color:'#e3b341', mono:true});
+    T('= row0*64+e', px + 10, 292, {size:9, color:'#3b475a', mono:true});
+    T('lS[r]', px + 10, 318, {size:9, color:'#55637a', mono:true});
+    T(st.lNew[rNow].toFixed(3), px + 10, 334, {size:11, color:'#39d0d8', mono:true});
+
+    // 底部
+    panel(40, 552, 920, 66, {fill:'#0b1119'});
+    T('for k in 0..7:  e = tid + k*256;  r = e/64;  d = e%64;  gi = row0 + r', 60, 578,
+      {size:11.5, color:'#8fb8e0', mono:true});
+    T('if (gi < Sq) O[gi*64 + d] = acc[k] / lS[r];   ← 全局只除这一次', 60, 600,
+      {size:11.5, color:'#e3b341', mono:true});
+  }
+});
+
+/* ---------- S10 复盘 ---------- */
+SC.push({
+  title: '10 · 全局复盘：省下来的到底是什么',
+  hl: ['kloop','launch'],
+  dur: 9000,
+  info: `
+    <h2>把整个 kernel 的账算一遍</h2>
+    <div class="sub">Sq=Sk=D=64 · BR=BC=32 · grid=2 · 2 轮 k0</div>
+    <p><b>1. 搬运路径</b>（每个 block）</p>
+    <ul>
+      <li>Q：<code>[32,64]</code> 读一次 → 2048 float = 8 KB</li>
+      <li>K：<code>[32,64]</code> × 2 轮 → 4096 float = 16 KB</li>
+      <li>V：<code>[32,64]</code> × 2 轮 → 4096 float = 16 KB</li>
+      <li>O：<code>[32,64]</code> 写一次 → 2048 float = 8 KB</li>
+      <li><b>S：0 字节。</b>整个过程只在共享内存里活了 32×32 个 float</li>
+    </ul>
+    <p>两个 block 合计约 96 KB 的全局显存流量。naive 版本光 S 就要走
+    <code>Sq×Sk×4 = 16 KB</code> 的写 + 三次读（softmax 读、softmax 写回、apply 读），
+    约 64 KB —— <b>在这个尺寸下 S 的流量就超过了 Flash 的全部流量</b>。
+    而且 naive 的 S 流量是 <code>O(Sq×Sk)</code>，Sk 一大就爆炸；Flash 是 <code>O(Sq×D)</code>，与 Sk 无关。</p>
+
+    <div class="box"><span class="k">★ 真正的收益</span>
+    naive 的显存占用是 <code>Sq×Sk×4</code> 字节。<b>Sq=Sk=8192 时是 256 MB</b>，
+    一个头就要这么多，多头、多 batch 直接爆显存。<br>
+    Flash 的占用是 <code>Br×Bc×4</code>，<b>常数</b>，与 Sk 无关。
+    这就是为什么 Flash Attention 让"长上下文"从不可能变成可能——不只是快，而是<b>放得下</b>。</div>
+
+    <div class="box"><span class="k">★ 这份实现的改进清单</span>
+    <ol>
+      <li><b>softmax 只有 32 个线程在干活</b>（tid&lt;32），其余 224 个线程在 <code>__syncthreads()</code> 上等着。
+      应该改成 warp 内协作归约，让 32 个线程合力处理一行，甚至让 8 个 warp 各自处理 4 行。</li>
+      <li><b>S 缺 padding</b>，softmax 阶段 32 路 bank conflict。改成 <code>S[BR][BC+1]</code> 即可。</li>
+      <li><b>Vs 重复读 8 次</b>，循环可以 k/j 对调。</li>
+      <li><b>causal 没有跳块</b>，一半的 tile 白算。</li>
+      <li><b>acc[8] 硬编码</b>，D 被限制在 64。</li>
+      <li><b>Qs 的维度写成了 BC</b>，靠 BR==BC 才正确。</li>
+      <li>Q 装载后缺一道 <code>__syncthreads()</code>，目前靠循环体内的屏障兜着。</li>
+    </ol>
+    </div>
+    <div class="box"><span class="k">★ 下一步</span>
+    把内层点积换成 <code>wmma::mma_sync</code>（D8）后，S 和 P·V 会变成真正的张量核运算，
+    FLOPs 吞吐能上 5–10 倍。但<b>数据搬运的结构不变</b>——那才是这个 kernel 的骨架。</div>`,
+  draw(t){
+    T('两轮 k0 的时间线', 40, 44, {size:13, color:'#e6edf7', w:600});
+    T('每个 block 内部：搬 K/V → 算 S → 更新 m/l/α → 更新 O，重复 2 次，最后写回', 40, 64,
+      {size:11, color:'#55637a'});
+
+    const stages = [
+      {name:'搬 Q', once:true},
+      {name:'k0=0', once:false},
+      {name:'k0=32', once:false},
+      {name:'写 O', once:true},
+    ];
+
+    // 时间线
+    const y = 130;
+    const xs = [80, 260, 560, 860];
+    xs.forEach((x, i) => {
+      const active = Math.floor(t * 4) === i;
+      panel(x, y, i === 0 || i === 3 ? 140 : 250, 90, {
+        fill: active ? '#0f1826' : '#0b1119',
+        stroke: active ? '#4c9aff' : '#1e2836'
+      });
+      T(stages[i].name, x + 12, y + 24, {size:12, color: active ? '#e6edf7' : '#55637a', w:600, mono:true});
+      const lines = i === 1 || i === 2
+        ? ['搬 K/V 32 行', 'S 32×32 · 4 波', 'm,l,α 32 行', 'acc ×8 更新']
+        : (i === 0 ? ['2048 float', '8 波 × 256'] : ['÷l 后写回', '2048 float']);
+      lines.forEach((l, li) => {
+        T(l, x + 12, y + 46 + li * 17, {size:9.5, color: active ? '#8fb8e0' : '#3b475a'});
+      });
+    });
+
+    // 流量对比条
+    T('全局显存流量对比', 40, 268, {size:12, color:'#e6edf7', w:600});
+    const barY = 296;
+    const totalFlash = 96, totalNaive = 96 + 64;
+    panel(40, barY, 920, 108, {fill:'#0b1119'});
+
+    T('Flash', 56, barY + 26, {size:10.5, color:'#6fdc8c', mono:true});
+    const segs = [
+      {v: 16, c: '#4c9aff', n: 'Q 16K'},
+      {v: 16, c: '#bc8cff', n: 'K 32K'},
+      {v: 16, c: '#3fb950', n: 'V 32K'},
+      {v: 16, c: '#39d0d8', n: 'O 16K'},
+    ];
+    // 实际：两 block 各 8+16+16+8 = 48 KB → 96 KB，此处按每 block 缩放
+    let cx2 = 120;
+    const un = 4.2;
+    [8, 16, 16, 8].forEach((v, i) => {
+      const c = ['#4c9aff', '#bc8cff', '#3fb950', '#39d0d8'][i];
+      ctx.fillStyle = c;
+      ctx.globalAlpha = 0.55;
+      ctx.fillRect(cx2, barY + 12, v / 8 * 34, 20);
+      ctx.globalAlpha = 1;
+      cx2 += v / 8 * 34 + 3;
+    });
+    T('96 KB（2 个 block）', 640, barY + 28, {size:10.5, color:'#8fb8e0', mono:true});
+
+    T('naive', 56, barY + 62, {size:10.5, color:'#f0883e', mono:true});
+    let cx3 = 120;
+    [8, 16, 16, 8].forEach((v, i) => {
+      const c = ['#4c9aff', '#bc8cff', '#3fb950', '#39d0d8'][i];
+      ctx.fillStyle = c; ctx.globalAlpha = 0.4;
+      ctx.fillRect(cx3, barY + 48, v / 8 * 34, 20);
+      ctx.globalAlpha = 1;
+      cx3 += v / 8 * 34 + 3;
+    });
+    // S 的额外流量
+    const grow = Math.min(1, Math.max(0, (t - 0.3) * 2));
+    ctx.fillStyle = '#f85149';
+    ctx.globalAlpha = 0.55;
+    ctx.fillRect(cx3, barY + 48, 64 * 34 / 8 * 1 * grow, 20);
+    ctx.globalAlpha = 1;
+    T('+ S 的 4 趟往返 ≈ 64 KB', cx3 + 6, barY + 62, {size:9.5, color:'#ffb1ac', alpha: grow});
+    T('160 KB', 760, barY + 64, {size:10.5, color:'#f0883e', mono:true});
+
+    T('真正要命的不是这 64 KB，而是它随 Sk 线性增长：Sq×Sk×4 的显存 + 4 趟往返', 56, barY + 92,
+      {size:10.5, color:'#f0883e'});
+
+    // 结论
+    panel(40, 430, 920, 186, {fill:'#0d1521', stroke:'#2b5b8c'});
+    T('一句话总结', 60, 460, {size:11, color:'#55637a', letterSpacing:1});
+    T('Flash Attention 没有减少一次浮点运算，', 60, 492, {size:15, color:'#e6edf7', w:600});
+    T('它只是让那个 Sq×Sk 的矩阵从来没有被写下来。', 60, 520, {size:15, color:'#7ee0ff', w:600});
+
+    T('代价：', 60, 562, {size:11, color:'#55637a'});
+    T('K/V 被每个 block 重复读（grid 倍） · causal 有一半 tile 白算 · 实现复杂度上升', 118, 562,
+      {size:11, color:'#8fb8e0'});
+    T('收益：', 60, 590, {size:11, color:'#55637a'});
+    T('显存 O(Sk) → O(1)  · 长序列从"放不下"变成"放得下"', 118, 590,
+      {size:11, color:'#6fdc8c'});
+  }
+});
+
+/* ==================================================================
+   5. 代码面板渲染
+   ================================================================== */
+function esc(s){
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+const KW = /\b(__global__|__shared__|__syncthreads|constexpr|static|const|int|float|void|for|if|else|return|break|bool|true|false|size_t|auto|extern)\b/g;
+function fmt(s){
+  let out = esc(s);
+  // 注释
+  const ci = out.indexOf('//');
+  let code = ci >= 0 ? out.slice(0, ci) : out;
+  const cm = ci >= 0 ? out.slice(ci) : '';
+  code = code
+    .replace(KW, '<span class="kw">$1</span>')
+    .replace(/\b(\d+(?:\.\d+)?f?)\b/g, '<span class="num">$1</span>')
+    .replace(/\b([A-Za-z_]\w*)\s*\(/g, '<span class="fn">$1</span>(');
+  // 上一步把 span 里的名字也处理了，简单回滚一下
+  code = code.replace(/<span class="fn"><span class="kw">/g, '<span class="kw">');
+  return code + (cm ? '<span class="cm">' + cm + '</span>' : '');
+}
+
+const codeEl = document.getElementById('code');
+CODE.forEach((l, i) => {
+  const d = document.createElement('div');
+  d.className = 'ln';
+  d.dataset.i = i;
+  d.innerHTML = '<span class="g">' + (l.n || '') + '</span><span class="t">' + fmt(l.t || ' ') + '</span>';
+  codeEl.appendChild(d);
+});
+const codeWrap = document.getElementById('codeWrap');
+
+function highlightCode(marks){
+  const set = {};
+  (marks || []).forEach(m => set[m] = true);
+  let first = null;
+  [...codeEl.children].forEach((el, i) => {
+    const on = set[CODE[i].m] === true;
+    el.classList.toggle('hl', on);
+    el.classList.toggle('dim', !on);
+    if (on && !first) first = el;
+  });
+  if (first){
+    codeWrap.scrollTo({ top: Math.max(0, first.offsetTop - codeWrap.clientHeight * 0.32), behavior: 'smooth' });
+  }
+}
+
+/* ==================================================================
+   6. 播放引擎
+   ================================================================== */
+let cur = 0, t = 0, playing = true, speed = 1, lastTs = 0;
+
+const timeline = document.getElementById('timeline');
+const tlEls = SC.map((s, i) => {
+  const d = document.createElement('div');
+  d.className = 'tl';
+  d.title = s.title;
+  d.innerHTML = '<div class="fill"></div>';
+  d.addEventListener('click', () => goto(i));
+  timeline.appendChild(d);
+  return d;
+});
+
+const infoEl = document.getElementById('info');
+const stageTitle = document.getElementById('stageTitle');
+
+function setScene(i){
+  cur = i;
+  t = 0;
+  const s = SC[i];
+  stageTitle.textContent = s.title;
+  infoEl.innerHTML = s.info;
+  infoEl.parentElement.scrollTop = 0;
+  highlightCode(s.hl);
+  tlEls.forEach((e, k) => {
+    e.classList.toggle('on', k === i);
+    e.classList.toggle('done', k < i);
+    e.querySelector('.fill').style.width = k < i ? '100%' : '0%';
+  });
+}
+
+function goto(i){
+  setScene(Math.max(0, Math.min(SC.length - 1, i)));
+}
+
+function draw(){
+  ctx.save();
+  ctx.clearRect(0, 0, W, H);
+  const s = SC[cur];
+  const tp = Math.min(1, t / 0.88);
+  s.draw(tp);
+  ctx.restore();
+  // 进度
+  const f = tlEls[cur].querySelector('.fill');
+  if (f) f.style.width = Math.min(100, t * 100) + '%';
+}
+
+function loop(ts){
+  if (!lastTs) lastTs = ts;
+  let dt = ts - lastTs;
+  lastTs = ts;
+  if (dt > 120) dt = 120;
+  if (playing){
+    t += dt * speed / SC[cur].dur;
+    if (t >= 1){
+      if (cur < SC.length - 1){ setScene(cur + 1); }
+      else { t = 1; playing = false; updatePlayBtn(); }
+    }
+  }
+  draw();
+  requestAnimationFrame(loop);
+}
+
+/* ---------- 控件 ---------- */
+const playBtn = document.getElementById('play');
+function updatePlayBtn(){
+  playBtn.innerHTML = playing ? '⏸ 暂停' : '▶ 播放';
+}
+playBtn.onclick = () => { playing = !playing; updatePlayBtn(); };
+document.getElementById('next').onclick = () => { if (cur < SC.length - 1) setScene(cur + 1); else { t = 0; } };
+document.getElementById('prev').onclick = () => { if (t > 0.25){ t = 0; } else if (cur > 0) setScene(cur - 1); };
+const spBtn = document.getElementById('speed');
+const SPEEDS = [0.5, 1, 1.5, 2, 0.25];
+let spIdx = 1;
+spBtn.onclick = () => {
+  spIdx = (spIdx + 1) % SPEEDS.length;
+  speed = SPEEDS[spIdx];
+  spBtn.textContent = speed.toFixed(2).replace(/0$/, '') + '×';
+};
+
+window.addEventListener('keydown', e => {
+  if (e.key === ' '){ e.preventDefault(); playing = !playing; updatePlayBtn(); }
+  else if (e.key === 'ArrowRight'){ setScene(Math.min(SC.length - 1, cur + 1)); }
+  else if (e.key === 'ArrowLeft'){ setScene(Math.max(0, cur - 1)); }
+});
+
+/* ==================================================================
+   7. 索引计算器
+   ================================================================== */
+const tidR = document.getElementById('tidR');
+const kR = document.getElementById('kR');
+const calcOut = document.getElementById('calcOut');
+
+function calc(){
+  const tid = +tidR.value;
+  const k = +kR.value;
+  const e = tid + k * 256;
+  const r = Math.floor(e / 64), c = e % 64;
+  const rS = Math.floor(e / 32), jS = e % 32;
+  const lines = [];
+  lines.push('tid=' + tid + '  k=' + k + '   e = tid + k*256 = <em>' + e + '</em>');
+  lines.push('');
+  lines.push('── Q / K / V 装载（e < BR*D = 2048）');
+  if (e < 2048){
+    lines.push('   r = e / 64 = e >> 6 = ' + r + '     c = e & 63 = ' + c);
+    lines.push('   Q: gi = row0 + r = ' + (ROW0 + r) + '   全局地址 = gi*64+c = ' + ((ROW0 + r) * 64 + c));
+    lines.push('      共享地址 = r*65 + c = ' + (r * 65 + c));
+    lines.push('   K/V: j = k0 + r   全局地址 = j*64 + c = ' + (0 * 64 + e) + ' (k0=0)');
+  } else {
+    lines.push('   e >= 2048 → 越界（该 k 不再参与）');
+  }
+  lines.push('');
+  lines.push('── S 计算（e < BR*BC = 1024）');
+  if (e < 1024){
+    lines.push('   r = e / 32 = e >> 5 = ' + rS + '     j = e & 31 = ' + jS);
+    lines.push('   S 共享地址 = r*32 + j = ' + (rS * 32 + jS));
+    lines.push('   warp 内：r 相同 → 一个 warp 算整行 S[' + rS + '][*]');
+  } else {
+    lines.push('   e >= 1024 → 越界');
+  }
+  lines.push('');
+  lines.push('── O 累加 / 写回');
+  lines.push('   r = e / 64 = ' + r + '     d = e & 63 = ' + d_c(e));
+  lines.push('   gi = row0 + r = ' + (ROW0 + r) + '   O 地址 = gi*64+d = ' + ((ROW0 + r) * 64 + (e % 64)));
+  calcOut.innerHTML = lines.join('\n');
+}
+function d_c(e){ return e % 64; }
+tidR.addEventListener('input', calc);
+kR.addEventListener('input', calc);
+
+/* ==================================================================
+   8. 启动
+   ================================================================== */
+function resize(){
+  fitCanvas();
+  draw();
+}
+window.addEventListener('resize', resize);
+document.getElementById('calcOut').style.whiteSpace = 'pre';
+
+setScene(0);
+updatePlayBtn();
+fitCanvas();
+calc();
+requestAnimationFrame(loop);
+
+})();
+</script>
+</body>
+</html>

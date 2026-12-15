@@ -169,106 +169,145 @@ constexpr int BR        = 32;      // 每个 block 管 32 行 query
 constexpr int BC        = 32;      // 每次处理 32 个 key
 constexpr int MAXD      = 64;
 constexpr int THREADS   = 256;
+constexpr int ACC_MAX   = (BR * MAXD) / THREADS;   // 8：每线程最多持有的 O 元素数
 
 __global__ void attn_flash_kernel(  const float* Q, 
                                     const float* K, 
                                     const float* V,
                                     float* O, int Sq, int Sk, 
                                     int D, float scale, int causal) {
-    // TODO(D7-1)：用 extern __shared__ 或静态数组实现上面的流程
-
-    __shared__ float Qs[BC][MAXD + 1]; // Q
-    __shared__ float Ks[BC][MAXD + 1]; // K 块：32×64 = 8 KB
-    __shared__ float Vs[BC][MAXD + 1]; // V 块：32×64 = 8 KB
-    __shared__ float S [BR][BC];     // 4 KB
+    __shared__ float Qs[BR][MAXD + 1]; // Q
+    __shared__ float Ks[BC][MAXD + 1]; // K 块
+    __shared__ float Vs[BC][MAXD + 1]; // V 块
+    __shared__ float S [BR][BC   + 1];   // 每行多一列，消 softmax 的 bank conflict
     __shared__ float mS[BR], lS[BR], alphaS[BR];
 
-    //load Qs
-    int tid = threadIdx.x;
-    const int row0 = blockIdx.x * BC;
+    const int tid = threadIdx.x;
+    const int row0 = blockIdx.x * BR;
+
+    // ---- 装载 Q ----
     for (int e = tid; e < BR * D; e += THREADS) {
-        int r = e / D, c = e % D;
-        int gi = row0 + r;
+        const int r = e / D, c = e % D;
+        const int gi = row0 + r;
         Qs[r][c] = (gi < Sq) ? Q[(size_t)gi * D + c] : 0.f;
     }
     if (tid < BR) { mS[tid] = -INFINITY; lS[tid] = 0.f; }
+    __syncthreads();                       // Qs / mS / lS 对后续所有线程可见
 
+    float acc[ACC_MAX];
+    #pragma unroll
+    for (int k = 0; k < ACC_MAX; ++k) acc[k] = 0.0f;
 
-    float acc[8];
-    for (int k=0;k<8;++k) acc[k] = 0.0f;
+    for (int k0 = 0; k0 < Sk; k0 += BC) {
+        // causal：整块 key 都在所有 query 行之后，后面也不可能再有有效的
+        if (causal && k0 > row0 + BR - 1) break;
 
-    for (int k0 = 0;k0 < Sk; k0 += BC) {
-        //load Ks Vs
-        for (int e = tid ; e < BC * D; e += THREADS) {
+        // ---- 装载 K/V 块 ----
+        for (int e = tid; e < BC * D; e += THREADS) {
             const int r = e / D, c = e % D, j = k0 + r;
-            if(j < Sk) {
+            if (j < Sk) {
                 Ks[r][c] = K[(size_t)j * D + c];
                 Vs[r][c] = V[(size_t)j * D + c];
-            }  else {
+            } else {
                 Ks[r][c] = 0.0f;
                 Vs[r][c] = 0.0f;
             }
         }
         __syncthreads();
 
-        //S 32 x 32 = Qs · Ksᵀ × scale
+        // ---- S = Qs · Ksᵀ × scale ----
         for (int e = tid; e < BR * BC; e += THREADS) {
-            int r = e / BC, j = e % BC;
+            const int r = e / BC, j = e % BC;
             float s = 0.0f;
-
             for (int d = 0; d < D; ++d) s += Qs[r][d] * Ks[j][d];
             s *= scale;
-
-            int gi = row0 + r, gj = k0 + j;
-            if (gj >= Sk) s = -INFINITY;          // 越界 key 不参与 softmax
+            const int gi = row0 + r, gj = k0 + j;
+            if (gj >= Sk) s = -INFINITY;
             if (causal && gj > gi) s = -INFINITY;
             S[r][j] = s;
         }
         __syncthreads();
 
-        //Row Softmax
-        if (tid < BR) {
-            int r = tid;
+        // ---- 行 softmax：每行 8 个线程（256 线程 = 32 行 × 8）----
+        {
+            const int r = tid / 8;        // 本线程负责哪一行
+            const int lane8 = tid % 8;    // 8 线程内的编号
+
             float mx = -INFINITY;
-            for (int j = 0; j < BC; ++j) mx = fmaxf(mx, S[r][j]);
-            float m_old = mS[r];
-            float m_new = fmaxf(m_old, mx);
-            float alpha = (m_old == -INFINITY) ? 0.f : expf(m_old - m_new);
+            for (int j = lane8; j < BC; j += 8) mx = fmaxf(mx, S[r][j]);
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 4));
+
+            const float m_old = mS[r];
+            const float m_new = fmaxf(m_old, mx);
+            const float alpha = (m_old == -INFINITY) ? 0.f : expf(m_old - m_new);
+
             float sum = 0.f;
-            for (int j = 0; j < BC; ++j) {
-                float p = expf(S[r][j] - m_new);
+            for (int j = lane8; j < BC; j += 8) {
+                const float p = expf(S[r][j] - m_new);
                 S[r][j] = p;
                 sum += p;
             }
-            lS[r]  = lS[r] * alpha + sum;
-            mS[r]  = m_new;
-            alphaS[r] = alpha;
+            sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+            sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+            sum += __shfl_xor_sync(0xffffffffu, sum, 4);
+
+            if (lane8 == 0) {
+                lS[r] = lS[r] * alpha + sum;
+                mS[r] = m_new;
+                alphaS[r] = alpha;
+            }
         }
         __syncthreads();
 
-        //acc[k] = acc[k]×alphaS[row] + Σ_j S[row][j]×Vs[j][d]
-        for (int k = 0; k < 8; ++k) {
-            int e = tid + k * THREADS;
-            if (e >= BR*D) break;
-            int r = e / D, d = e % D;
-            float a = alphaS[r];
-            float o = acc[k] * a;
-            for (int j = 0; j < BC; ++j) o += S[r][j] * Vs[j][d];
-            acc[k] = o;
+        // ---- O 更新 ----
+        // THREADS 是 D 的倍数时（测试里 D ∈ {4,8,16,32,64}），
+        // d = tid % D 在各 k 之间不变 → j 放外层，Vs[j][d] 只读一次
+        if (THREADS % D == 0) {
+            const int d0 = tid % D;
+            const int r_base = tid / D;
+            const int r_step = THREADS / D;
+
+            #pragma unroll
+            for (int k = 0; k < ACC_MAX; ++k) {
+                const int e = tid + k * THREADS;
+                if (e >= BR * D) break;
+                acc[k] *= alphaS[r_base + k * r_step];
+            }
+            for (int j = 0; j < BC; ++j) {
+                const float v = Vs[j][d0];
+                #pragma unroll
+                for (int k = 0; k < ACC_MAX; ++k) {
+                    const int e = tid + k * THREADS;
+                    if (e >= BR * D) break;
+                    acc[k] += S[r_base + k * r_step][j] * v;
+                }
+            }
+        } else {
+            for (int k = 0; k < ACC_MAX; ++k) {
+                const int e = tid + k * THREADS;
+                if (e >= BR * D) break;
+                const int r = e / D, d = e % D;
+                float o = acc[k] * alphaS[r];
+                for (int j = 0; j < BC; ++j) o += S[r][j] * Vs[j][d];
+                acc[k] = o;
+            }
         }
         __syncthreads();
     }
-    for (int k = 0; k < 8; ++k) {
-        int e = tid + k * THREADS;
-        int r = e / D, d = e % D, gi = row0 + r;
-        if (e >= BR*D) break;
+
+    // ---- 写回 ----
+    for (int k = 0; k < ACC_MAX; ++k) {
+        const int e = tid + k * THREADS;
+        if (e >= BR * D) break;
+        const int r = e / D, d = e % D, gi = row0 + r;
         if (gi < Sq) O[(size_t)gi * D + d] = acc[k] / lS[r];
     }
 }
 
 void attention_flash(const float* Q, const float* K, const float* V, float* O,
                      int Sq, int Sk, int D, bool causal) {
-    // TODO(D7-1)：grid = ceil(Sq/BR)，block = 256
     const int block = 256;
     const int grid = (Sq + BR - 1) / BR;
     const float scale = 1.0f / sqrtf((float)D);
