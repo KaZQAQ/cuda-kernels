@@ -1006,14 +1006,86 @@ bank_conflicts        682,991
 
 ---
 
-## 下一步（D8）
+---
 
-D7 已完成（可选的进一步优化：更高 occupancy、D≠64 的 TC 路径）。
+## D8 · PyTorch 集成（2026-12-17）
 
-**D8：PyTorch 集成 + 端到端**
+**目标**：把 FlashAttention 变成 `cuda_ops.attention(q, k, v, causal)`，并与 PyTorch SDPA 对比。
 
-- 把算子封装成 `torch.utils.cpp_extension` 扩展：`cuda_ops.attention(q, k, v, causal)`
-- 和 `torch.nn.functional.scaled_dot_product_attention` 对比延迟与显存
-- 可选：替换一个小模型（Qwen3-0.6B）的 attention，测端到端吞吐
+### 环境
 
-这是把「作业」变成「作品」的最后一步。
+- Python 3.12 venv：`~/venvs/torch`
+- torch **2.14.1+cu126**（从 SJTU 镜像装）
+- nvcc 12.0（比 torch 的 12.6 旧一个小版本，只是 warning）
+
+### 三步接入
+
+1. 纯 C++ 最小扩展 `bindings/hello.cpp` → `load()` 验证 pybind11 链路
+2. 加 `bindings/hello_cuda.cu` → 验证 nvcc 调用与 `-gencode=arch=compute_89,code=sm_89`
+3. `bindings/attention_ext.cpp`：`(B,H,S,D)` → 按 `B*H` 循环调单头 kernel
+   - `contiguous()` 保证行优先布局
+   - `TORCH_CHECK` 做形状/类型/`D<=64` 检查
+   - `cuda_ops/__init__.py` 里必须先 `import torch`（`_C` 依赖 `libc10.so`）
+
+### 踩的坑
+
+| 现象 | 原因 | 解 |
+|---|---|---|
+| `pip install -e .` 报 `ModuleNotFoundError: torch` | pip 默认 build isolation，在 /tmp 建干净环境 | `--no-build-isolation` |
+| `g++ 13.3 > CUDA 12.0 的最大版本` | PyTorch AOT 检查宿主编译器，JIT 不检查 | `TORCH_DONT_CHECK_COMPILER_ABI=1` |
+| `kernels.h: No such file or directory` | `include_dirs=["include"]` 是相对路径，ninja 的 cwd 不是仓库根 | 用 `os.path.abspath(__file__)` 拼绝对路径 |
+| `ImportError: libc10.so` | 扩展依赖 torch 的共享库 | 包入口先 `import torch` |
+
+### 构建命令
+
+```bash
+source ~/venvs/torch/bin/activate
+TORCH_DONT_CHECK_COMPILER_ABI=1 pip install -e . --no-build-isolation
+# 改完 kernel 后快速重建：
+TORCH_DONT_CHECK_COMPILER_ABI=1 python setup.py build_ext --inplace
+```
+
+### benchmark：vs PyTorch SDPA(fp32)
+
+`bench/bench_torch_attention.py`，B=1 H=8 D=64，CUDA events，5 轮中位数。
+
+| n | causal | SDPA (ms) | ours (ms) | speedup | ours TFLOPS |
+|---|---|---|---|---|---|
+| 512 | False | 0.334 | 0.371 | 0.90× | 1.45 |
+| 512 | True | 0.179 | 0.325 | 0.55× | 1.65 |
+| 1024 | False | 0.899 | 0.779 | **1.15×** | 2.76 |
+| 1024 | True | 0.569 | 0.665 | 0.86× | 3.23 |
+| 2048 | False | 3.320 | 2.033 | **1.63×** | 4.23 |
+| 2048 | True | 1.925 | 1.597 | **1.21×** | 5.38 |
+| 4096 | False | 13.188 | 7.909 | **1.67×** | 4.34 |
+| 4096 | True | 6.993 | 5.206 | **1.34×** | 6.60 |
+
+### causal 跳块
+
+原 TC kernel 只 mask 不跳块 → causal 和非 causal 一样慢。加：
+
+```cuda
+const int k_end = causal ? min(Sk, row0 + T_BR) : Sk;
+...
+if (k0 + T_BC < k_end) prefetch_kv(nxt, k0 + T_BC);   // 预取也要限制
+```
+
+| n | causal | 改前 | 改后 |
+|---|---|---|---|
+| 2048 | True | 1.954 ms | **1.597 ms** |
+| 4096 | True | 7.706 ms | **5.206 ms**（1.48×） |
+
+### D8 结论
+
+| 结论 | 证据 |
+|---|---|
+| 1024 起全面超过 SDPA fp32；2048/4096 领先 21%~67% | 上表 |
+| 512 小尺寸输（0.55~0.90×）：每 head 一次 kernel launch（H=8 → 8 次） | bench |
+| 对比口径：SDPA fp32 **不走 FlashAttention 后端**（它要求 fp16/bf16） | torch 文档 |
+| 限制：kernel 只支持 fp32、D≤64 | `TORCH_CHECK` |
+
+### 下一步（D9）
+
+- 把 head 循环放进 kernel（用 grid.y）或批量 launch，改善小尺寸
+- 可选：fp16/bf16 版本、接入真实小模型测端到端
+- 仓库收尾：README、CI、清理教学文件

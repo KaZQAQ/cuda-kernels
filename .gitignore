@@ -9,3 +9,5 @@ build/
 ncu_out/
 __pycache__/
 *.egg-info/
+.vscode/
+*.so

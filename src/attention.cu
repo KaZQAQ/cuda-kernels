@@ -386,15 +386,18 @@ __global__ void attn_flash_tc_kernel(const float* Q, const float* K, const float
         }
     };
 
+    // causal：只需要扫到「本 block 最靠后 query 行」对应的 key
+    const int k_end = causal ? min(Sk, row0 + T_BR) : Sk;
+
     prefetch_kv(0, 0);
     __pipeline_commit();
 
-    for (int k0 = 0, step = 0; k0 < Sk; k0 += T_BC, ++step) {
+    for (int k0 = 0, step = 0; k0 < k_end; k0 += T_BC, ++step) {
         const int cur = step & 1;
         const int nxt = cur ^ 1;
 
         // 预取下一块（与当前块的计算重叠）
-        if (k0 + T_BC < Sk) prefetch_kv(nxt, k0 + T_BC);
+        if (k0 + T_BC < k_end) prefetch_kv(nxt, k0 + T_BC);
         __pipeline_commit();
         __pipeline_wait_prior(1);
         __syncthreads();
