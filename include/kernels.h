@@ -79,3 +79,6 @@ void attention_naive(const float* Q, const float* K, const float* V, float* O,
 // FlashAttention 前向：不落盘 S，按 K/V 分块 + online softmax。
 void attention_flash(const float* Q, const float* K, const float* V, float* O,
                      int Sq, int Sk, int D, bool causal);
+
+void attention_flash_batched(const float* Q, const float* K, const float* V, float* O,
+                             int B, int H, int Sq, int Sk, int D, bool causal);

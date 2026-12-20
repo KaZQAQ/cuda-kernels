@@ -12,14 +12,13 @@
 // =====================================================================
 
 // ---------------------------------------------------------------------
-// attention_naive：已实现，作为正确性基线和性能对照
+// attention_naive作为正确性基线和性能对照
 //
 // 三趟：
 //   1) S[i][j] = scale * dot(Q[i], K[j])        （写进全局 S）
 //   2) 逐行 softmax（就地）
 //   3) O[i][d] = sum_j P[i][j] * V[j][d]
 //
-// 它的代价就是 S 的显存：Sq × Sk × 4 字节。
 // ---------------------------------------------------------------------
 
 __global__ void attn_score_kernel(const float* Q, const float* K, float* S,
@@ -110,9 +109,7 @@ void attention_naive(const float* Q, const float* K, const float* V, float* O,
 }
 
 // =====================================================================
-// attention_flash：你要写的部分
-//
-// ---------------------------------------------------------------------
+// --------------------------------------------------------------------
 // 思路（online softmax，按 K/V 分块，S 不落显存）
 //
 //   每个 block 负责 Br 行 query：
@@ -145,26 +142,6 @@ void attention_naive(const float* Q, const float* K, const float* V, float* O,
 //       S [Br][Bc]  64*32*4 =  8 KB
 //       m[Br], l[Br] 各 64 个 float
 //
-//   分工建议：
-//     - S 有 Br*Bc = 2048 个元素，256 线程 → 每线程算 8 个
-//     - O 有 Br*D  = 4096 个元素，每线程 16 个，放寄存器里跨 k0 累加
-//     - 行统计（m/l）放共享内存：让 threads 0..Br-1 各管一行做归约，
-//       得到的 alpha / P 再让所有线程用
-//
-// ---------------------------------------------------------------------
-//   1. m 初值是 -INFINITY，不是 0；l 初值是 0
-//   2. O 在每轮 k0 都要先乘 alpha 再累加 P·V
-//   3. causal 时不能只"跳过"被 mask 的位置——要把它们的 P 置 0，
-//      否则行和 l 会算进不该算的项
-//   4. 最后一步 O /= l（不是 /= l 之前就写回）
-//   5. Sq/Sk/D 可能不是 Br/Bc 的倍数：装载、计算、写回都要有边界判断
-//   6. alpha = exp(m_old - m_new) ≤ 1，不会溢出；但若 m_new = -inf 会有 NaN（全 mask 的行）
-//
-//   建议顺序：
-//     a) 先 Br=Bc=32、只支持 D=64，跑通 64x64x64 的 causal=false
-//     b) 再打开 causal
-//     c) 再支持任意 D（动态共享内存 / 模板）
-//     d) 最后把 S 的乘法换成 Tensor Core（可选，D8 之后再说）
 // ---------------------------------------------------------------------
 
 constexpr int BR        = 32;      // 每个 block 管 32 行 query
@@ -183,6 +160,12 @@ __global__ void attn_flash_kernel(  const float* Q,
     __shared__ float Vs[BC][MAXD + 1]; // V 块
     __shared__ float S [BR][BC   + 1];   // 每行多一列，消 softmax 的 bank conflict
     __shared__ float mS[BR], lS[BR], alphaS[BR];
+
+    const int bh = blockIdx.y;
+    Q += (size_t)bh * (size_t)Sq * D;
+    K += (size_t)bh * (size_t)Sk * D;
+    V += (size_t)bh * (size_t)Sk * D;
+    O += (size_t)bh * (size_t)Sq * D;
 
     const int tid = threadIdx.x;
     const int row0 = blockIdx.x * BR;
@@ -347,6 +330,12 @@ __global__ void attn_flash_tc_kernel(const float* Q, const float* K, const float
     __shared__ float S [T_BR][T_BC + 4];
     __shared__ float mS[T_BR], lS[T_BR], alphaS[T_BR];
 
+    const int bh = blockIdx.y;
+    Q += (size_t)bh * (size_t)Sq * T_D;
+    K += (size_t)bh * (size_t)Sk * T_D;
+    V += (size_t)bh * (size_t)Sk * T_D;
+    O += (size_t)bh * (size_t)Sq * T_D;
+
     const int tid = threadIdx.x;          // 0..127
     const int warp = tid >> 5;            // 0..3
     const int lane = tid & 31;
@@ -356,7 +345,7 @@ __global__ void attn_flash_tc_kernel(const float* Q, const float* K, const float
     const int tl = lane & 3;              // 0..3
     const int row0 = blockIdx.x * T_BR;
 
-    // ---- 装载 Q（只做一次） ----
+    // ---- 装载 Q ----
     for (int e = tid; e < T_BR * T_D; e += 128) {
         int r = e / T_D, c = e % T_D;
         int gi = row0 + r;
@@ -540,6 +529,21 @@ void attention_flash(const float* Q, const float* K, const float* V, float* O,
     } else {
         const int block = 256;
         const int grid = (Sq + BR - 1) / BR;
+        attn_flash_kernel<<<grid, block>>>(Q, K, V, O, Sq, Sk, D, scale, causal ? 1 : 0);
+    }
+}
+
+void attention_flash_batched(const float* Q, const float* K, const float* V, float* O,
+                             int B, int H, int Sq, int Sk, int D, bool causal) {
+    const float scale = 1.0f / sqrtf((float)D);
+    const int heads = B * H;
+    if (D == 64) {
+        const int block = 128;
+        dim3 grid((Sq + T_BR - 1) / T_BR, heads);
+        attn_flash_tc_kernel<<<grid, block>>>(Q, K, V, O, Sq, Sk, scale, causal ? 1 : 0);
+    } else {
+        const int block = 256;
+        dim3 grid((Sq + BR - 1) / BR, heads);
         attn_flash_kernel<<<grid, block>>>(Q, K, V, O, Sq, Sk, D, scale, causal ? 1 : 0);
     }
 }

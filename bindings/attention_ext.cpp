@@ -26,16 +26,9 @@ torch::Tensor attention_forward(torch::Tensor q, torch::Tensor k, torch::Tensor 
 
     auto out = torch::empty_like(qc);
 
-    const size_t q_stride = (size_t)Sq * D;
-    const size_t k_stride = (size_t)Sk * D;
-
-    for (int64_t bh = 0; bh < B * H; ++bh) {
-        attention_flash(qc.data_ptr<float>() + bh * q_stride,
-                        kc.data_ptr<float>() + bh * k_stride,
-                        vc.data_ptr<float>() + bh * k_stride,
-                        out.data_ptr<float>() + bh * q_stride,
-                        (int)Sq, (int)Sk, (int)D, causal);
-    }
+    attention_flash_batched(qc.data_ptr<float>(), kc.data_ptr<float>(), vc.data_ptr<float>(),
+                            out.data_ptr<float>(), (int)B, (int)H,
+                            (int)Sq, (int)Sk, (int)D, causal);
     return out;
 }
 

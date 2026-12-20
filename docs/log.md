@@ -1084,8 +1084,117 @@ if (k0 + T_BC < k_end) prefetch_kv(nxt, k0 + T_BC);   // 预取也要限制
 | 对比口径：SDPA fp32 **不走 FlashAttention 后端**（它要求 fp16/bf16） | torch 文档 |
 | 限制：kernel 只支持 fp32、D≤64 | `TORCH_CHECK` |
 
-### 下一步（D9）
+---
 
-- 把 head 循环放进 kernel（用 grid.y）或批量 launch，改善小尺寸
-- 可选：fp16/bf16 版本、接入真实小模型测端到端
-- 仓库收尾：README、CI、清理教学文件
+## D9 · GPT-2 端到端接入 + head 批量（2026-12-20）
+
+**目标**：把 `cuda_ops.attention` 接进真实 Transformer（GPT-2 small），验证接口可用性，
+量化「算子优化 → 端到端」的传导比例，并根据测量做针对性优化。
+
+**为什么是 GPT-2**：head_dim=64、MHA（无 GQA）、fp32，正好在现 kernel 的支持范围内。
+Qwen3-0.6B 是 head_dim=128 + GQA + bf16，需要先改 kernel，放到后面。
+
+### 环境与踩坑
+
+- dev venv：torch 2.14.1+cu126（构建 kernel）+ transformers 5.27.1；nvcc 12.0
+- 驱动（620.85）更新后 torch 初始化 CUDA 时 segfault：
+  `libcuda` 来自 WSL（620），但 `libnvidia-ptxjitcompiler` 被解析到系统里旧的 580 库
+  → 解：把 WSL 驱动目录加进 `LD_LIBRARY_PATH`
+- 装 SGLang 会把 torch 升到 2.15+cu132 并混入 cu12/cu13 两套包，导致 CUDA 初始化 segfault
+  → **kernel 构建、模型运行、SGLang 各用独立 venv**
+
+### 探测 GPT-2 的 SDPA 调用
+
+`scratch/gpt2_probe.py`：每个 forward 调用 `F.scaled_dot_product_attention` **12 次**（每层 1 次）：
+
+- q 形状 `(1, 12, seq, 64)`，float32
+- `is_causal=True`、`attn_mask=None`、`dropout_p=0.0`、`scale=0.125`（= 1/√64）
+
+拦截条件（不满足就 fallback 到原 SDPA）：CUDA + fp32 + 4D + `D<=64` +
+Q/K 同头数（无 GQA）+ `attn_mask is None` + `dropout_p == 0` + `scale == 1/√D`。
+
+### 第一步：直接接入，端到端反而变慢
+
+改前（单次）：
+
+| seq | SDPA attn (share) | 我们 attn (share) | 端到端 |
+|---|---|---|---|
+| 128 | 0.369 ms (6.2%) | 1.691 ms (22.9%) | 0.81× |
+| 512 | 2.397 ms (10.9%) | 5.207 ms (20.8%) | 0.88× |
+| 1024 | 7.157 ms (16.0%) | 10.102 ms (20.9%) | 0.93× |
+
+原因：每个 head 一次 kernel launch。GPT-2 一个 forward = 12 层 × 12 head = **144 次 launch**；
+seq=128 时每个 kernel 只有 4 个 block，launch 开销占大头（单头 CUDA bench 里 seq=128 约 13 µs，
+×12 ≈ 156 µs，和每层实测 ~141 µs 吻合）。
+
+### 第二步：head 批量（grid.y）
+
+- 两个 kernel 开头按 `blockIdx.y` 偏移 Q/K/V/O：`Q += bh * Sq * D` 等
+- 新增 `attention_flash_batched(..., B, H, ...)`：`grid = dim3(ceil(Sq/BR), B*H)`
+- `attention_flash` 保留（grid.y=1），C++ 测试/bench 不用改
+- 绑定层一次调用，不再按 head 循环
+
+### 结果
+
+说明：同一台机器、dev venv；每项 5 次运行取中位数
+（bench 脚本内部先 warmup，再跑固定迭代；e2e 用 `torch.manual_seed(0)` 固定输入）。
+
+**单头 CUDA bench（`make abench`）**
+
+| Sq=Sk | naive (ms) | flash (ms) | naive GF/s | flash GF/s |
+|---|---|---|---|---|
+| 128 | 0.024 | 0.011 | 178 | 382 |
+| 256 | 0.063 | 0.017 | 264 | 1010 |
+| 512 | 0.218 | 0.030 | 308 | 2260 |
+| 1024 | 1.222 | 0.068 | 220 | 3963 |
+| 2048 | 5.303 | **0.171** | 203 | **6279** |
+
+**vs PyTorch SDPA fp32（B=1, H=8, D=64）**
+
+| n | causal | SDPA (ms) | ours (ms) | speedup | ours TFLOPS |
+|---|---|---|---|---|---|
+| 512 | False | 0.294 | 0.157 | **1.93×** | 3.42 |
+| 512 | True | 0.196 | 0.095 | **1.89×** | 5.62 |
+| 1024 | False | 0.981 | 0.470 | **2.07×** | 4.56 |
+| 1024 | True | 0.601 | 0.290 | **2.07×** | 7.39 |
+| 2048 | False | 3.501 | 1.859 | **1.88×** | 4.62 |
+| 2048 | True | 2.004 | 1.025 | **1.96×** | 8.38 |
+| 4096 | False | 13.853 | 7.229 | **1.93×** | 4.75 |
+| 4096 | True | 7.325 | 3.731 | **1.94×** | 9.21 |
+
+**GPT-2 端到端（B=1, fp32, 固定输入, 5 次中位数）**
+
+| seq | base (ms) | ours (ms) | speedup | max_logit_diff |
+|---|---|---|---|---|
+| 128 | 9.167 | 8.783 | **1.03×** | 2.79e-2 |
+| 512 | 32.729 | 30.806 | **1.04×** | 6.31e-2 |
+| 1024 | 66.088 | 60.923 | **1.08×** | 3.74e-2 |
+
+speedup 是每次运行内 base/ours 比值的中位数（端到端有 ~±10% 波动）。
+
+**attention 时间与占比（事件包住每次 SDPA 调用，5 次中位数）**
+
+| seq | SDPA attn ms (share) | ours attn ms (share) |
+|---|---|---|
+| 128 | 0.756 (8.2%) | **0.657 (7.4%)** |
+| 512 | 2.795 (10.3%) | **1.878 (6.2%)** |
+| 1024 | 10.113 (15.5%) | **5.634 (8.9%)** |
+
+head 批量前后 attention 时间：1.691 / 5.207 / 10.102 ms → 0.657 / 1.878 / 5.634 ms（**1.8~2.8×**）。
+
+### D9 结论
+
+| 结论 | 证据 |
+|---|---|
+| 接口在真实模型里可用：312/312 次 SDPA 调用被拦截 | e2e |
+| head 批量后 attention 时间降 1.8~2.8× | 上表 |
+| 现在 attention 已快过 SDPA fp32 | 占比 7.4/6.2/8.9% vs 8.2/10.3/15.5% |
+| 端到端 1.03~1.08×：attention 只占 6~15% | 5 次中位数 |
+| TF32 精度：logit max diff 2.8e-2~6.3e-2（12 层累积） | e2e |
+| 限制：fp32、D≤64、无 GQA；Qwen 需要再改 kernel | wrapper 条件 |
+
+### 下一步（D10）
+
+- Qwen2.5-0.5B：GQA + bf16（head_dim=64）；Qwen3-0.6B 还要 D=128
+- 端到端：把 decode / 生成也测了
+- 收尾：CI、博客、README、清理 scratch
