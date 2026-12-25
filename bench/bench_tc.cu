@@ -55,7 +55,8 @@ static bool verify(void (*run)(), float rtol) {
         for (int k = 0; k < gK; ++k)
             acc += (double)hA[(size_t)i * gK + k] * hB[(size_t)k * gN + j];
         const float ref = (float)acc;
-        if (std::fabs(got[(size_t)i * gN + j] - ref) > rtol * std::fmax(1.0f, std::fabs(ref)))
+        const auto diff = std::fabs(got[(size_t)i * gN + j] - ref);
+        if (!std::isfinite(diff) || diff > rtol * std::fmax(1.0f, std::fabs(ref)))
             return false;
     }
     return true;

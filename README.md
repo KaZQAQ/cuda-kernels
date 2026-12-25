@@ -8,7 +8,7 @@
 
 | 结果 | 数字 |
 |---|---|
-| TF32 Tensor Core GEMM | 512–4096³ 达 **6.7–9.5 TFLOPS**，cuBLAS(TF32) 的 **0.63–0.95×** |
+| TF32 Tensor Core GEMM | 4096³ 对原版 **1.393×**，36/36 轮更快，详见[计时与硬件计数器](docs/tf32/) |
 | FlashAttention（fp32, D=64, 单头） | 2048² 约 **0.171 ms / 6.3 TFLOPS**（naive 5.3 ms，约 31×） |
 | FlashAttention vs PyTorch SDPA(fp32) | B=1,H=8 时 512–4096 领先 **1.88–2.07×** |
 | GPT-2 端到端 | 替换 SDPA 后 **1.03–1.08×**；attention 占比 6–15% |
@@ -53,7 +53,9 @@ Makefile     纯 CUDA 构建/测试/benchmark
 make atest      # attention 正确性：13 形状（含 causal、D=4..64）
 make abench     # attention 性能（naive vs FlashAttention）
 make tctest     # TF32 Tensor Core GEMM 正确性
-make tcbench    # TF32 Tensor Core GEMM 性能
+make tcbench    # TF32 Tensor Core GEMM 与 cuBLAS 对比
+make tccompare  # 25 种形状下比较原版及自动路径
+make tcprofile  # 需要 ncu 和硬件计数器访问权限
 make gbench     # FP32 GEMM 对比
 make run        # 向量加
 ```
@@ -100,8 +102,29 @@ python scratch/gpt2_attn_share.py        # attention 在 GPT-2 里占多少时�
 
 ## 关键结果
 
-**GEMM（TF32, 4096³）**：9.0 TFLOPS，cuBLAS 的 0.63×；DRAM 96% 饱和，受限于
-64×64 分块的算术强度只有 16（平衡点 108）。
+### TF32 GEMM 自动调度
+
+原有 `gemm_tc(A, B, C, M, N, K)` 接口不变。输入是连续行主序 FP32 矩阵，TF32 乘法、FP32 累加。M 或 N 为零时跳过计算，K 为零时输出全零。使用同一个 64×64×16 分块模板，编译出四个版本，主机端按形状静态选择，无在线试跑和设备同步。
+
+| 条件（按顺序判断） | 路径 | 设计依据 |
+|---|---|---|
+| M < 128 或 N < 128 或 K < 64 | baseline | 保留小尺寸原版 |
+| M ≥ 512 且 K ≥ 3072 且 N×K ≥ 3072² | both | 每 8 个行块一组，提高 B 的 L2 复用，同时使用 padding |
+| 其他 | pad | 双缓冲 As/Bs 行跨度从 16/64 调到 20/72，降低 bank conflict |
+
+最后一组按实际行块数映射。非对齐 K 或 N 保留原有标量边界路径。仅分组的 group 版本用于消融实验。阈值根据本机扫描确定，换 GPU 后建议重跑 `--sweep`。可通过 `include/gemm_tc_variants.h` 查询策略或强制指定版本。
+
+| M×N×K | 原版 ms | 自动调度 ms | 配对加速比 | 更快轮数 |
+|---|---:|---:|---:|---:|
+| 1024³ | 0.248 | 0.230 | 1.135× | 27/36 |
+| 2048³ | 1.770 | 1.557 | 1.154× | 28/36 |
+| 3072³ | 8.875 | 6.002 | 1.298× | 28/36 |
+| 4096³ | 20.897 | 14.864 | 1.393× | 36/36 |
+| 512×4096×4096 | 2.085 | 1.557 | 1.345× | 29/36 |
+
+以上为相对原始 TF32 内核的配对结果。耗时和配对比各自取中位数。Nsight Compute 在 4096³ 上测得 DRAM 读取从 4.428 GB 降到 0.703 GB，L2 命中从 49.74% 提升到 93.58%。[全部 25 种形状、回放指标和复现步骤](docs/tf32/)。
+
+`make tctest` 对 20 种形状分别检查四条显式路径和自动路径，对照 CPU double 累加、基线输出及输出缓冲区两侧的哨兵。另测空输入和调度边界。大矩阵在 `tccompare` 中对照完整基线输出。
 
 **FlashAttention 单头**（`make abench`，5 次中位数）：
 

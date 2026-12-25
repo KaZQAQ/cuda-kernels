@@ -89,11 +89,11 @@ TCBENCH := build/bench_tc
 
 .PHONY: tctest tcbench
 
-$(TCCHECK): $(TCCHECK_SRCS) $(HDRS) include/tc_utils.h
+$(TCCHECK): $(TCCHECK_SRCS) $(HDRS) include/tc_utils.h include/gemm_tc_variants.h
 	@mkdir -p build
 	$(NVCC) $(NVFLAGS) $(TCCHECK_SRCS) -o $@
 
-$(TCBENCH): $(TCBENCH_SRCS) $(HDRS) include/tc_utils.h
+$(TCBENCH): $(TCBENCH_SRCS) $(HDRS) include/tc_utils.h include/gemm_tc_variants.h
 	@mkdir -p build
 	$(NVCC) $(NVFLAGS) $(TCBENCH_SRCS) -o $@ -lcublas
 
@@ -124,3 +124,15 @@ atest: $(ATCHECK)
 
 abench: $(ATBENCH)
 	./$(ATBENCH)
+
+.PHONY: tccompare tcprofile
+
+build/compare_tc: src/gemm_tc.cu bench/compare_tc.cu include/kernels.h include/tc_utils.h include/gemm_tc_variants.h
+	@mkdir -p build
+	$(NVCC) $(NVFLAGS) src/gemm_tc.cu bench/compare_tc.cu -o $@
+
+tccompare: build/compare_tc
+	./build/compare_tc
+
+tcprofile: build/compare_tc
+	ncu --set full -k regex:gemm_tc_kernel -o build/tc-dispatch -f ./build/compare_tc --profile

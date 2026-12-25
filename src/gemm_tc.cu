@@ -1,4 +1,5 @@
 #include "kernels.h"
+#include "gemm_tc_variants.h"
 #include "tc_utils.h"
 #include <cuda_pipeline.h>
 
@@ -12,18 +13,6 @@
 // 线程不再拥有"自己的"输出，而是持有 fragment 规定的几个元素。
 //
 // ---------------------------------------------------------------------
-// 建议的实现顺序（一次只做一步，每步都跑 make tctest）
-//
-//   step 1  单个 warp、单个 16x8 tile、K 只有 8
-//           验证 fragment 布局对不对。用 M=16, N=8, K=8 测。
-//   step 2  加 K 循环（每次 8）
-//   step 3  扩到 block 级：4 个 warp，BM=BN=64
-//   step 4  加共享内存 + 边界处理，跑通全部 11 个形状
-//
-// 前两步可以临时写在一个 scratch 文件里，验证完删掉。
-// ---------------------------------------------------------------------
-// 目标结构（step 3 之后）
-//
 //   每个 block：128 线程 = 4 个 warp，负责 C 的 64x64
 //   4 个 warp 排成 2x2，每个 warp 负责 32x32
 //
@@ -34,7 +23,7 @@
 //   每个 warp 的 32x32 = 2 个 m-tile (16) x 4 个 n-tile (8)
 //   每个线程的累加器：float acc[2][4][4]
 //
-//   共享内存：As[64][16]、Bs[16][64]（8 KB）
+//   共享内存：双缓冲，每个 stage 的逻辑形状为 As[64][16]、Bs[16][64]
 //   每个 BK=16 分成 2 个 k-slice（每次 8）
 // =====================================================================
 
@@ -45,7 +34,8 @@ constexpr int TBK = 16;
 constexpr int TN_THREADS = 128;                       // 4 warp
 constexpr int TNT = TN_THREADS;                       // 别名，方便阅读
 
-__device__ __forceinline__ void load_tile(float (*As)[TBK], float (*Bs)[TBN],
+template<int StrideA, int StrideB>
+__device__ __forceinline__ void load_tile(float (*As)[StrideA], float (*Bs)[StrideB],
                                           const float* A, const float* B,
                                           int row0, int col0, int k0,
                                           int M, int N, int K) {
@@ -88,6 +78,7 @@ __device__ __forceinline__ void load_tile(float (*As)[TBK], float (*Bs)[TBN],
     }
 }
 
+template<bool Grouped, bool Padded>
 __global__ void gemm_tc_kernel(const float* A, const float* B, float* C,
                                int M, int N, int K) {
     // ---- 线程身份 ----
@@ -104,21 +95,22 @@ __global__ void gemm_tc_kernel(const float* A, const float* B, float* C,
         for (int j = 0; j < 4; ++j)
             for (int c = 0; c < 4; ++c) acc[i][j][c] = 0.0f;
 
-    // TODO(D6-1)：
-    //   1) 声明共享内存 As[TBM][TBK]、Bs[TBK][TBN]
-    __shared__ float As[2][TBM][TBK]; //64x16
-    __shared__ float Bs[2][TBK][TBN]; //16x64
-    //   2) 外层循环 k0 走 0..K 步 TBK：
-    //        a. 装载 As/Bs（可以复用 gemm.cu 里 load_tile 的写法，先不管流水线）
-    //        b. __syncthreads()
-    //        c. for ks in {0, 8}：          // 每个 k-slice 8 深
-    //             对每个 m-tile(0..1)、n-tile(0..3)：
-    //               按布局从 As/Bs 取 a0..a3、b0..b1，
-    //               用 f2tf32 转换后调用 mma_m16n8k8
-    //        d. __syncthreads()
-    int row0 = blockIdx.y * TBM;      // C 的行起点
-    int col0 = blockIdx.x * TBN;      // C 的列起点
-    // 序章
+    // Multiples of four keep each cp.async destination 16-byte aligned.
+    __shared__ __align__(16) float As[2][TBM][TBK + (Padded ? 4 : 0)];
+    __shared__ __align__(16) float Bs[2][TBK][TBN + (Padded ? 8 : 0)];
+
+    int row0 = blockIdx.y * TBM;
+    int col0 = blockIdx.x * TBN;
+    if constexpr (Grouped) {
+        // Within each group visit consecutive row tiles for the same B tile.
+        // The last group can have fewer rows, including a single tile.
+        constexpr int group_rows = 8;
+        const int first = (blockIdx.y / group_rows) * group_rows;
+        const int rows = min(group_rows, int(gridDim.y) - first);
+        const int local = (blockIdx.y - first) * gridDim.x + blockIdx.x;
+        row0 = (first + local % rows) * TBM;
+        col0 = (local / rows) * TBN;
+    }
     load_tile(As[0], Bs[0], A, B, row0, col0, 0, M, N, K);
     __pipeline_commit();
 
@@ -202,9 +194,40 @@ __global__ void gemm_tc_kernel(const float* A, const float* B, float* C,
     //   c3 -> (行基址 + group + 8, 列基址 + tid*2 + 1)
 }
 
+TcVariant select_gemm_tc(int M, int N, int K) {
+    // Static sm_89 policy calibrated by compare_tc --sweep. No device query
+    // or timing on the submission path. Grouping benefits large B panels.
+    if (M < 128 || N < 128 || K < 64) return TcVariant::Baseline;
+    constexpr long long large_b = 3072LL * 3072;
+    if (M >= 8 * TBM && K >= 3072 && 1LL * N * K >= large_b)
+        return TcVariant::GroupedPadded;
+    return TcVariant::Padded;
+}
+
+void gemm_tc_variant(const float* A, const float* B, float* C, int M, int N, int K,
+                     TcVariant variant) {
+    if (M <= 0 || N <= 0) return;
+    if (K == 0) {
+        cudaMemsetAsync(C, 0, sizeof(float) * M * N);
+        return;
+    }
+    const dim3 grid(1 + (N - 1) / TBN, 1 + (M - 1) / TBM);
+    switch (variant) {
+    case TcVariant::Baseline:
+        gemm_tc_kernel<false, false><<<grid, TNT>>>(A, B, C, M, N, K);
+        break;
+    case TcVariant::Padded:
+        gemm_tc_kernel<false, true><<<grid, TNT>>>(A, B, C, M, N, K);
+        break;
+    case TcVariant::Grouped:
+        gemm_tc_kernel<true, false><<<grid, TNT>>>(A, B, C, M, N, K);
+        break;
+    case TcVariant::GroupedPadded:
+        gemm_tc_kernel<true, true><<<grid, TNT>>>(A, B, C, M, N, K);
+        break;
+    }
+}
+
 void gemm_tc(const float* A, const float* B, float* C, int M, int N, int K) {
-    // 4 个 warp，共 128 线程
-    dim3 block(128);
-    dim3 grid((N + TBN - 1) / TBN, (M + TBM - 1) / TBM);
-    gemm_tc_kernel<<<grid, block>>>(A, B, C, M, N, K);
+    gemm_tc_variant(A, B, C, M, N, K, select_gemm_tc(M, N, K));
 }
